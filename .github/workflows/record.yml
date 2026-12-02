@@ -1,0 +1,110 @@
+name: Record walkthroughs
+
+# Records captioned walkthrough videos of the Axiom app (record.mjs).
+# - workflow_dispatch: record one scenario and keep the video as an artifact.
+# - pull_request touching the recorder: record every regression scenario
+#   against production, so a recorder change is tested on the real app.
+# - nightly: record every regression scenario again, so an app change that
+#   breaks a recording fails here within a day. (Vercel previews sit behind
+#   SSO, so the recorder runs against production.)
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Scenario file, relative to the repository root
+        required: true
+        default: scenarios/reg-f-1006.yaml
+      base:
+        description: App origin to record against
+        required: true
+        default: https://axiom.org
+  pull_request:
+    branches: [main]
+    paths:
+      - record.mjs
+      - lib.mjs
+      - scenarios/**
+      - package.json
+      - bun.lock
+      - bunfig.toml
+      - .github/workflows/record.yml
+  schedule:
+    - cron: "41 7 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: record-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  record:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6.0.2
+
+      - uses: actions/setup-node@v6.4.0
+        with:
+          node-version: 22
+
+      - uses: oven-sh/setup-bun@v2.2.0
+        with:
+          bun-version: latest
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Install Chromium, ffmpeg and fallback fonts
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core
+          bunx playwright install --with-deps chromium
+
+      - name: Record
+        env:
+          SCENARIO: ${{ inputs.scenario }}
+          BASE: ${{ inputs.base }}
+        run: |
+          set -u
+          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
+            scenarios="$SCENARIO"
+          else
+            scenarios=$(grep -lxF 'regression: true' scenarios/*.yaml)
+            BASE=https://axiom.org
+          fi
+          status=0
+          for file in $scenarios; do
+            name=$(basename "$file" .yaml)
+            echo "::group::$name"
+            node record.mjs --scenario "$file" --base "$BASE" --out "out/$name" || status=1
+            echo "::endgroup::"
+          done
+          exit $status
+
+      - name: Summarize
+        if: always()
+        run: |
+          for log in out/*/run-log.json; do
+            [ -f "$log" ] || continue
+            node -e '
+              const log = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+              const lines = [`### ${log.scenario}`, "", "| Rule | Expected | API | Headline | OK |", "| --- | --- | --- | --- | --- |"];
+              for (const run of log.runs) for (const check of run.checks)
+                lines.push(`| ${check.output} | ${JSON.stringify(check.expected)} | ${JSON.stringify(check.api)} | ${run.headline ? run.headline.label + " " + run.headline.value : "none"} | ${check.ok && run.headlineOk ? "yes" : "NO"} |`);
+              if (log.video) lines.push("", `Video: ${log.video.file}, ${log.video.seconds.toFixed(1)} s, ${log.video.width}x${log.video.height}`);
+              for (const failure of log.failures) lines.push(`- FAIL ${failure}`);
+              console.log(lines.join("\n") + "\n");
+            ' "$log" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Keep the take
+        if: always() && (github.event_name != 'schedule' || failure())
+        uses: actions/upload-artifact@v4
+        with:
+          name: walkthrough-${{ github.run_id }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
