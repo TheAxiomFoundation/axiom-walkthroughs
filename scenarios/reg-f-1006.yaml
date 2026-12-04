@@ -1,0 +1,65 @@
+# Regulation F walkthrough: two debt-collection rules run on scenarios.
+# It reproduces the 2026-11-30 Reg F demo video step for step, and the
+# walkthrough workflow runs it against production on recorder PRs and on a
+# daily schedule, so an app change that breaks a recording shows up there.
+name: reg-f-1006
+title: "Regulation F: time-barred debt and disputes"
+regression: true
+
+rules:
+  time_barred:
+    file: us:regulations/12-cfr/1006/26
+    rule: legal_action_prohibited
+  dispute:
+    file: us:regulations/12-cfr/1006/38
+    rule: dispute_collection_must_cease
+
+captions:
+  t26: "12 CFR 1006.26(b): suing or threatening to sue over a time-barred debt"
+  run26: "Click Run to enter a scenario's facts"
+  facts26: "The limitations period has run, and the collector sued or threatened to sue a consumer"
+  res26: "The collector broke the rule (True)"
+  flip26: "Click Edit inputs and change one fact: the limitations period hasn't run"
+  res26b: "The collector didn't break this rule (False)"
+  t38: "12 CFR 1006.38(d)(2): ceasing collection after a timely written dispute"
+  facts38: "Click Run, set the written dispute and its receipt to true, and leave the rest false"
+  res38: "The collector must stop collecting until it sends a qualifying response (True)"
+
+steps:
+  - open: time_barred
+    caption: t26
+  - tab: Run
+    caption: run26
+    lead: 1.2
+    hold: 1.6
+  - set:
+      Applicable Statute Of Limitations Has Expired: true
+      Debt Collector Action Concerns Consumer: true
+      Debt Collector Brings Or Threatens Legal Action To Collect Debt: true
+    caption: facts26
+    hold: 1.2
+  - run:
+      expect: { legal_action_prohibited: true }
+    caption: res26
+  - edit_inputs: true
+    caption: flip26
+  - set:
+      Applicable Statute Of Limitations Has Expired: false
+    hold: 1.2
+  - run:
+      expect: { legal_action_prohibited: false }
+    caption: res26b
+  - open: dispute
+    caption: t38
+  - tab: Run
+    caption: facts38
+    lead: 1.0
+    hold: 1.2
+  - set:
+      Written Dispute Submitted Within Validation Period: true
+      Dispute Received By Debt Collector: true
+    hold: 1.2
+  - run:
+      expect: { dispute_collection_must_cease: true }
+    caption: res38
+    hold: 5.5
