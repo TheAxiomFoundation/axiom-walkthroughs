@@ -48,10 +48,10 @@ export const DEFAULTS = Object.freeze({
   maxCalculateSeconds: 6,
   // POST /api/axiom/runtime/calculate allows 20 requests a minute per IP.
   // Worst-case recovery sends 1 initial + up to 9 probes + 1 combined retry +
-  // 1 root/outputs-only fallback + 1 overflow batch = 13 requests.
+  // 1 outputs-only fallback + 1 root-only coverage fallback + 1 overflow = 14.
   rateMax: 20,
   rateWindowSeconds: 60,
-  rateReserve: 13,
+  rateReserve: 14,
 });
 
 // The DOM the recorder drives. Each anchor's file is a path in the axiom.org
@@ -75,6 +75,7 @@ export const SELECTORS = Object.freeze({
   resultInputsReview: 'details.result-input-review section[aria-label="Inputs to review"] .result-input',
   resultInputLabel: "span",
   resultInputValue: "strong",
+  inputSearch: 'input[aria-label="Find inputs across all entities"]',
 });
 
 export const SOURCE_ANCHORS = Object.freeze([
@@ -98,6 +99,7 @@ export const SOURCE_ANCHORS = Object.freeze([
   { file: "src/components/axiom/graph-viewer/result-explanation.tsx", text: '<details className="result-review-section result-input-review">', why: "Inputs to review disclosure" },
   { file: "src/components/axiom/graph-viewer/result-explanation.tsx", text: '<div className="result-input" key={inputId}><span>', why: "Inputs to review entry" },
   { file: "src/components/axiom/graph-viewer/household-composer.tsx", text: "<label key={`${item.id}:${field.name}`}><span>", why: "fact label" },
+  { file: "src/components/axiom/graph-viewer/household-composer.tsx", text: 'aria-label="Find inputs across all entities"', why: "cross-entity input search" },
 ]);
 
 const STEP_KINDS = ["open", "caption", "blank", "tab", "set", "set_case", "month", "run", "edit_inputs", "pause"];
@@ -118,7 +120,7 @@ const isNonNegInt = (value) => Number.isInteger(value) && value >= 0;
 // Matches axiom.org's RUN_PERIOD_RE (src/lib/axiom/runtime/run-period.ts).
 const MONTH = /^(19|20|21)\d{2}-(0[1-9]|1[0-2])$/;
 
-function isValidOrigin(value) {
+export function isValidOrigin(value) {
   if (typeof value !== "string") return false;
   let parsed;
   try {
@@ -129,7 +131,7 @@ function isValidOrigin(value) {
   if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
   if (!parsed.hostname) return false;
   if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
-  return parsed.pathname === "/" && parsed.origin === value.replace(/\/$/, "");
+  return parsed.pathname === "/";
 }
 
 /** Lower-case letters and digits only: a form label and the input or rule name
@@ -550,13 +552,22 @@ export function caseFacts(resolved, feeding, { skipFalse = false, mustReset = ne
  *   that value) first, then option.label.
  * Throws if zero or more than one option matches at the winning tier.
  */
-export function matchSelectOption(options, value, name = "field") {
+export function matchSelectOption(options, value, name = "field", defaultValue = undefined) {
   const target = String(value);
   const defaultLabel = `default — ${target}`;
-  const isDefaultMatch = (o) => o.value === "" && (o.label === target || o.label === defaultLabel);
-  const byLabel = options.filter((o) => o.label === target || isDefaultMatch(o));
+  const isDefaultMatch = (o) => {
+    if (o.value !== "") return false;
+    if (defaultValue !== undefined && typeof value !== "string") return value === defaultValue;
+    return o.label === target || o.label === defaultLabel;
+  };
+  const byLabel = options.filter((o) => o.label === target || (o.value === "" && (o.label === target || o.label === defaultLabel)));
   const byValue = options.filter((o) => o.value === target || isDefaultMatch(o));
-  const tiers = typeof value === "string" ? [byLabel, byValue] : [byValue, byLabel];
+  // For numeric/boolean values, never fall back to matching another option's
+  // label when a folded numeric/boolean default exists (e.g. default code 1
+  // labelled "Tier A" vs code 2 labelled "1").
+  const tiers = typeof value === "string"
+    ? [byLabel, byValue]
+    : (defaultValue !== undefined ? [byValue] : [byValue, byLabel]);
   for (const matches of tiers) {
     if (matches.length === 1) return matches[0];
     if (matches.length > 1) {
@@ -606,32 +617,51 @@ const isRootOnlyVariables = (variables, ruleName) =>
  *   its outputs merge into the adopted outputs.
  * Returns { primary, overflow, outputs } or null if no adopted response exists.
  */
-export function pickRunResult(exchanges, ruleName) {
+export function pickRunResult(exchanges, ruleName, expectedRoot = null) {
   const ordered = exchanges
+    .filter((item) => expectedRoot === null || item.root === expectedRoot)
     .map((item, idx) => ({ item, idx }))
     .sort((a, b) => ((a.item.sentAt ?? a.item.at ?? a.idx) - (b.item.sentAt ?? b.item.at ?? b.idx)) || (a.idx - b.idx))
     .map(({ item }) => item);
 
   const hasRoot = (item) => item.status === 200 && isObject(item.outputs) && Object.hasOwn(item.outputs, ruleName);
+
+  // Separate an optional trailing overflow request (whether 200 or failed): in
+  // viewer-app.tsx, overflow is always the final request after primary
+  // resolution, has non-empty variables disjoint from all prior requests, and
+  // does not ask for ruleName.
+  let prefix = ordered;
+  let overflowCandidate = null;
+  if (ordered.length >= 2) {
+    const tail = ordered[ordered.length - 1];
+    const prior = ordered.slice(0, -1);
+    const tailVars = Array.isArray(tail.variables) ? tail.variables : null;
+    if (tailVars && tailVars.length > 0 && !tailVars.includes(ruleName)) {
+      const priorVars = new Set(prior.flatMap((e) => (Array.isArray(e.variables) ? e.variables : [])));
+      const disjointFromPrior = tailVars.every((v) => !priorVars.has(v));
+      const priorHasPrimary = prior.some(hasRoot);
+      if (disjointFromPrior && priorHasPrimary) {
+        prefix = prior;
+        overflowCandidate = tail;
+      }
+    }
+  }
+
   let lastFail = -1;
-  for (let i = 0; i < ordered.length; i++) if (ordered[i].status !== 200) lastFail = i;
+  for (let i = 0; i < prefix.length; i++) if (prefix[i].status !== 200) lastFail = i;
 
   let primaryIdx = -1;
   const afterFail = [];
-  for (let i = lastFail + 1; i < ordered.length; i++) {
-    if (hasRoot(ordered[i])) afterFail.push(i);
+  for (let i = lastFail + 1; i < prefix.length; i++) {
+    if (hasRoot(prefix[i])) afterFail.push(i);
   }
   if (afterFail.length) {
-    // If a multi-variable traced response succeeded and was immediately
-    // followed only by a 1-variable [ruleName] root check (viewer-app.tsx
-    // line 1571), keep the traced response; an empty-variables [] fallback
-    // only runs when no traced response succeeded.
     const lastIdx = afterFail[afterFail.length - 1];
-    const lastItem = ordered[lastIdx];
+    const lastItem = prefix[lastIdx];
     const isSingleRootCheck = Array.isArray(lastItem.variables) && lastItem.variables.length === 1 && lastItem.variables[0] === ruleName;
     if (isSingleRootCheck && afterFail.length >= 2) {
       const prevIdx = afterFail[afterFail.length - 2];
-      if (Array.isArray(ordered[prevIdx].variables) && ordered[prevIdx].variables.length > 1) {
+      if (Array.isArray(prefix[prevIdx].variables) && prefix[prevIdx].variables.length > 1) {
         primaryIdx = prevIdx;
       } else {
         primaryIdx = lastIdx;
@@ -640,9 +670,8 @@ export function pickRunResult(exchanges, ruleName) {
       primaryIdx = lastIdx;
     }
   } else if (lastFail >= 0) {
-    // Early saved root-only fallback before failed probes/retry (line 1534 -> 1572).
     for (let i = lastFail - 1; i >= 0; i--) {
-      if (hasRoot(ordered[i]) && isRootOnlyVariables(ordered[i].variables, ruleName)) {
+      if (hasRoot(prefix[i]) && isRootOnlyVariables(prefix[i].variables, ruleName)) {
         primaryIdx = i;
         break;
       }
@@ -650,18 +679,12 @@ export function pickRunResult(exchanges, ruleName) {
   }
   if (primaryIdx < 0) return null;
 
-  const primary = ordered[primaryIdx];
-  const primaryVars = new Set(Array.isArray(primary.variables) ? primary.variables : []);
-  let overflow = null;
-  for (let i = primaryIdx + 1; i < ordered.length; i++) {
-    const candidate = ordered[i];
-    if (candidate.status !== 200 || !isObject(candidate.outputs)) continue;
-    if (!Array.isArray(candidate.variables) || candidate.variables.length === 0) continue;
-    if (candidate.variables.includes(ruleName)) continue;
-    if (primaryVars.size > 0 && candidate.variables.some((v) => primaryVars.has(v))) continue;
-    overflow = candidate;
-  }
-  const outputs = overflow ? { ...primary.outputs, ...overflow.outputs } : { ...primary.outputs };
+  const primary = prefix[primaryIdx];
+  const overflow = overflowCandidate && overflowCandidate.status === 200 && isObject(overflowCandidate.outputs)
+    ? overflowCandidate
+    : null;
+  // Matches run-request.ts mergeRunBatches: primary outputs take precedence on overlap.
+  const outputs = overflow ? { ...overflow.outputs, ...primary.outputs } : { ...primary.outputs };
   return { primary, overflow, outputs };
 }
 
@@ -689,7 +712,17 @@ export function controlAnswer(raw) {
  */
 export function sentFactProblems(expected, sent, applied) {
   const problems = [];
-  const sentByName = new Map(Object.entries(sent ?? {}).map(([key, value]) => [bareName(key), value]));
+  const sentByName = new Map();
+  const sentRawKeys = new Map();
+  for (const [key, value] of Object.entries(sent ?? {})) {
+    const name = bareName(key);
+    if (sentByName.has(name)) {
+      problems.push(`${name}: the run sent duplicate/conflicting keys (${JSON.stringify(sentRawKeys.get(name))} and ${JSON.stringify(key)})`);
+      continue;
+    }
+    sentByName.set(name, value);
+    sentRawKeys.set(name, key);
+  }
   const hasApplied = Array.isArray(applied);
   const appliedNames = hasApplied ? new Set(applied.map(bareName)) : null;
   let anySentOrExpected = sentByName.size > 0;
@@ -780,11 +813,20 @@ export function resultRowProblems(answers, rows, { reviewInputs = null, directIn
           out.problems.push(`${name}: Inputs to review shows ${JSON.stringify(revMatches[0].value)}, not ${JSON.stringify(formatValue(answer.value))}`);
         }
         const ancestors = ancestorByInput?.get(name);
-        if (ancestors) {
+        let matchedAncestor = 0;
+        if (ancestors && ancestors.size > 0) {
           for (const ancestor of ancestors) {
             const ancRows = byName.get(normalizeName(ancestor)) ?? [];
-            if (ancRows.length === 1) addShow(ancRows[0].label);
+            if (ancRows.length > 1) {
+              out.problems.push(`${name}: ${ancRows.length} result rows carry parent label ${ancestor}`);
+            } else if (ancRows.length === 1) {
+              addShow(ancRows[0].label);
+              matchedAncestor++;
+            }
           }
+        }
+        if (matchedAncestor === 0) {
+          out.problems.push(`${name}: transitive sent fact has no unique parent row in Calculation overview`);
         }
       }
       continue;
@@ -795,7 +837,7 @@ export function resultRowProblems(answers, rows, { reviewInputs = null, directIn
   return out;
 }
 
-const NUMERIC_CELL = /^-?\d[\d,]*(?:\.\d+)?$/;
+const NUMERIC_CELL = /^-?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][+-]?\d+)?$/;
 
 function tableShows(text, value) {
   const trimmed = String(text ?? "").trim();
@@ -905,7 +947,6 @@ export function buildTimeline(events, lead) {
     const next = events[i + 1];
     const to = next ? Math.max(0, next.start - lead) : null;
     if (!event.text) return;
-    if (to !== null && to - from < 1e-6) return;
     windows.push({ id: event.id, text: event.text, from, to });
   });
   return windows;
@@ -970,18 +1011,25 @@ function ffColor(hex) {
  * frame on a boundary shows one caption). Returns { filters, textFiles }:
  * textFiles is [{ path, text }] for the recorder to write first.
  */
-export function captionFilters(timeline, { width, height, band, fontSize, lineGap, font, singleLineMax, maxLine, bandColor, textColor, ruleColor, ruleHeight }, textPath) {
+export function captionFilters(timeline, { width, height, band, fontSize, lineGap, font, singleLineMax, maxLine, bandColor, textColor, ruleColor, ruleHeight, lineHeight = null, fps = null, duration = null }, textPath) {
   const filters = [`pad=${width}:${height + band}:0:0:color=${ffColor(bandColor)}`];
   if (ruleHeight > 0) filters.push(`drawbox=x=0:y=${height}:w=${width}:h=${ruleHeight}:color=${ffColor(ruleColor)}:t=fill`);
   const textFiles = [];
+  const stepHeight = lineHeight ?? fontSize;
   timeline.forEach((window, i) => {
     const lines = splitCaption(window.text, { singleLineMax, maxLine });
-    const blockHeight = lines.length * fontSize + (lines.length - 1) * lineGap;
-    const enable = window.to === null ? `gte(t,${window.from.toFixed(3)})` : `gte(t,${window.from.toFixed(3)})*lt(t,${window.to.toFixed(3)})`;
+    const blockHeight = lines.length * stepHeight + (lines.length - 1) * lineGap;
+    let enable;
+    if (fps !== null) {
+      const { firstFrame, lastFrame } = windowFrameRange(window, fps, duration);
+      enable = window.to === null ? `gte(n,${firstFrame})` : `between(n,${firstFrame},${lastFrame})`;
+    } else {
+      enable = window.to === null ? `gte(t,${window.from.toFixed(3)})` : `gte(t,${window.from.toFixed(3)})*lt(t,${window.to.toFixed(3)})`;
+    }
     lines.forEach((line, j) => {
       const file = textPath(i, j);
       textFiles.push({ path: file, text: line });
-      const y = height + ruleHeight + Math.round((band - ruleHeight - blockHeight) / 2) + j * (fontSize + lineGap);
+      const y = height + ruleHeight + Math.round((band - ruleHeight - blockHeight) / 2) + j * (stepHeight + lineGap);
       filters.push(`drawtext=fontfile=${filterEscape(font)}:textfile=${filterEscape(file)}:expansion=none:fontsize=${fontSize}:fontcolor=${ffColor(textColor)}:x=(w-text_w)/2:y=${y}:enable='${enable}'`);
     });
   });
@@ -1028,6 +1076,8 @@ export function fontMetrics(bytes) {
   }
   if (lengths.head < 54 || lengths.hhea < 36 || lengths.maxp < 6) throw new Error("the font's metric tables are truncated");
   const unitsPerEm = data.getUint16(tables.head + 18);
+  const yMin = data.getInt16(tables.head + 38);
+  const yMax = data.getInt16(tables.head + 42);
   const ascent = data.getInt16(tables.hhea + 4);
   const descent = data.getInt16(tables.hhea + 6);
   const numberOfHMetrics = data.getUint16(tables.hhea + 34);
@@ -1091,7 +1141,7 @@ export function fontMetrics(bytes) {
       return 0;
     };
   }
-  return { unitsPerEm, ascent, descent, glyph, advance, lsb };
+  return { unitsPerEm, ascent, descent, yMin, yMax, glyph, advance, lsb };
 }
 
 /** A line's width in pixels at fontSize, and the characters the font has no glyph for. */
@@ -1114,14 +1164,18 @@ export function textWidth(text, metrics, fontSize) {
 
 /**
  * Measures each caption's lines, split as the band shows them, in the caption
- * font. Uses ceiling pixels (never rounds down) and also checks the font's
- * ascent-to-descent height against the band under the accent rule.
+ * font. Uses ceiling pixels (never rounds down) and checks the font's vertical
+ * extent (max of hhea ascent-descent and head yMax-yMin) against the band
+ * under the accent rule.
  */
 export function captionFit(captions, video, metrics) {
   const room = video.width - 2 * video.sideMargin;
   const availHeight = video.band - video.ruleHeight;
-  const lineHeight = metrics.ascent > metrics.descent
-    ? Math.max(video.fontSize, Math.ceil(((metrics.ascent - metrics.descent) * video.fontSize) / metrics.unitsPerEm))
+  const hheaSpan = metrics.ascent > metrics.descent ? metrics.ascent - metrics.descent : 0;
+  const bboxSpan = (metrics.yMax ?? 0) > (metrics.yMin ?? 0) ? metrics.yMax - metrics.yMin : 0;
+  const verticalSpan = Math.max(hheaSpan, bboxSpan);
+  const lineHeight = verticalSpan > 0
+    ? Math.max(video.fontSize, Math.ceil((verticalSpan * video.fontSize) / metrics.unitsPerEm))
     : video.fontSize;
   const lines = [];
   const problems = [];
@@ -1222,9 +1276,9 @@ export function captureProblems(frames, { from, to, checkpoints = [] } = {}) {
       problems.push("the screencast frames never changed after recording started");
     }
     for (const cp of checkpoints) {
-      const after = frames.filter((f) => f.t >= cp.afterT);
+      const after = frames.filter((f) => f.t >= cp.afterT && f.t <= to);
       if (!after.length) {
-        problems.push(`the screencast stalled before ${cp.label} (last frame at ${frames[frames.length - 1].t.toFixed(2)} s, needed >= ${cp.afterT.toFixed(2)} s)`);
+        problems.push(`the screencast stalled before ${cp.label} (no frame in [${cp.afterT.toFixed(2)}, ${to.toFixed(2)}])`);
       } else if (cp.beforeHash && after.every((f) => f.sha256 && f.sha256 === cp.beforeHash)) {
         problems.push(`the screencast never updated visually after ${cp.label}`);
       }
@@ -1310,9 +1364,12 @@ function matchesVerticalScroll(prev, mid, next, tx, ty, xEnd, yEnd, width, heigh
  */
 function maxTileFlash(prev, mid, next, width, height, channels, tileSize, tileThreshold, ratio, scrolling) {
   let worst = null;
-  for (let ty = 0; ty < height; ty += tileSize) {
+  // Use 50%-overlapping tiles so a small localized patch (such as 3x3 pixels)
+  // near a tile boundary sits completely inside at least one tile.
+  const step = Math.max(1, Math.floor(tileSize / 2));
+  for (let ty = 0; ty < height; ty += step) {
     const yEnd = Math.min(height, ty + tileSize);
-    for (let tx = 0; tx < width; tx += tileSize) {
+    for (let tx = 0; tx < width; tx += step) {
       const xEnd = Math.min(width, tx + tileSize);
       let sumIn = 0;
       let sumOut = 0;

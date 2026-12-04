@@ -80,9 +80,9 @@ jobs:
             fi
             scenarios=("$SCENARIO")
           else
-            while IFS= read -r -d '' file; do
-              scenarios+=("$file")
-            done < <(node --input-type=module -e '
+            list_file="$(mktemp)"
+            trap 'rm -f "$list_file"' EXIT
+            node --input-type=module -e '
               import fs from "node:fs";
               import path from "node:path";
               import yaml from "js-yaml";
@@ -94,7 +94,11 @@ jobs:
                 const doc = yaml.load(fs.readFileSync(full, "utf8"));
                 if (isRegressionScenario(doc)) process.stdout.write(`${full}\0`);
               }
-            ')
+            ' > "$list_file"
+            while IFS= read -r -d '' file; do
+              scenarios+=("$file")
+            done < "$list_file"
+            rm -f "$list_file"
             BASE=https://axiom.org
           fi
           if [ "${#scenarios[@]}" -eq 0 ]; then

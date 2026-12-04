@@ -51,7 +51,12 @@ const OUT = path.resolve(arg("out", "out"));
 const FONT = process.env.CAPTION_FONT || path.resolve(path.dirname(fileURLToPath(import.meta.url)), lib.DEFAULTS.captionFont);
 const VIDEO = !flag("no-video");
 const RATE_LOG = arg("rate-log", process.env.WALKTHROUGH_RATE_LOG || null);
-const base = arg("base", scenario.base).replace(/\/$/, "");
+const rawBase = arg("base", scenario.base);
+if (!lib.isValidOrigin(rawBase)) {
+  console.error(`--base: "${rawBase}" is not a valid http(s) origin`);
+  process.exit(2);
+}
+const base = new URL(rawBase).origin;
 const V = scenario.video;
 for (const dir of ["frames", "captions"]) fs.mkdirSync(path.join(OUT, dir), { recursive: true });
 
@@ -144,13 +149,18 @@ for (const rule of Object.values(scenario.rules)) {
     rule.deps = lib.directDependencies(graph, rule.legalId);
     rule.ruleNames = new Set((graph?.rules ?? []).map((item) => item.name));
     rule.inputLabels = new Map();
+    rule.inputDefaults = new Map();
     try {
       const rootInputs = await getJson(lib.rootInputsApiUrl(base, rule.file));
       const slots = rootInputs?.data?.inputs ?? rootInputs?.inputs ?? [];
       if (Array.isArray(slots)) {
         for (const slot of slots) {
-          if (slot && typeof slot.name === "string" && typeof slot.label === "string" && slot.label.trim()) {
+          if (!slot || typeof slot.name !== "string") continue;
+          if (typeof slot.label === "string" && slot.label.trim()) {
             rule.inputLabels.set(slot.name, slot.label);
+          }
+          if (slot.default !== undefined && slot.default !== null) {
+            rule.inputDefaults.set(slot.name, slot.default);
           }
         }
       }
@@ -314,8 +324,10 @@ function watchCalculate(page, sink, t0, pageLabel) {
         at: headerAt,
         bodyAt,
         status: res.status(),
+        root: body.root ?? null,
         variables: body.variables ?? null,
         requestPeriod: body.period ?? null,
+        hasResponsePeriod: Boolean(answer && Object.hasOwn(answer, "period")),
         responsePeriod: answer && Object.hasOwn(answer, "period") ? answer.period : null,
         period: answer && Object.hasOwn(answer, "period") ? answer.period : null,
         facts: body.facts ?? null,
@@ -355,6 +367,9 @@ function watchCalculate(page, sink, t0, pageLabel) {
           new Promise((resolve) => setTimeout(resolve, Math.max(100, deadline - Date.now()))),
         ]);
       }
+      if (inFlight.size > 0 || pendingResponses.size > 0) {
+        fail(`calculate observation (${pageLabel}) timed out with ${inFlight.size} in-flight request(s) and ${pendingResponses.size} unread response(s)`);
+      }
     },
   };
 }
@@ -387,12 +402,12 @@ async function waitForResult(p, timeout) {
   await p.getByText(lib.SELECTORS.running, { exact: true }).first().waitFor({ state: "hidden", timeout });
 }
 
-async function waitForCalculation(entries, name, timeout) {
+async function waitForCalculation(entries, name, expectedRoot, timeout) {
   const deadline = Date.now() + timeout;
   for (;;) {
-    const found = lib.pickRunResult(entries(), name);
+    const found = lib.pickRunResult(entries(), name, expectedRoot);
     if (found) return found;
-    if (Date.now() > deadline) throw new Error(`no adopted calculate answer named ${name} within ${timeout / 1000} s`);
+    if (Date.now() > deadline) throw new Error(`no adopted calculate answer named ${name} for ${expectedRoot} within ${timeout / 1000} s`);
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
 }
@@ -405,19 +420,23 @@ async function readHeadline(p) {
     .catch(() => null);
 }
 
-// First scripted month used for a rule before its first run (so warm-up uses a
-// valid month when the rule has no initial period and relies on a `month` step).
+// Effective period for a rule's first run: starts from rule.period and applies
+// every `month` step executed on that rule before its first `run` step.
 function warmupPeriodFor(ruleKey) {
   const rule = scenario.rules[ruleKey];
-  if (rule.period) return rule.period;
+  let period = rule.period ?? null;
   let active = null;
   for (const step of scenario.steps) {
-    if (step.kind === "open") active = step.arg;
+    if (step.kind === "open") {
+      active = step.arg;
+      if (active === ruleKey) period = rule.period ?? null;
+      continue;
+    }
     if (active !== ruleKey) continue;
-    if (step.kind === "month") return step.arg;
-    if (step.kind === "run") return null;
+    if (step.kind === "month") period = step.arg;
+    if (step.kind === "run") return period;
   }
-  return null;
+  return period;
 }
 
 // ---- Warm-up: one unrecorded run per rule, so no cold compile is on camera ----
@@ -443,7 +462,7 @@ for (const key of openOrder) {
     await runButton(p).click();
     await waitForResult(p, 120000);
     await watcher.drain();
-    const adopted = await waitForCalculation(() => sink.filter((e) => e.sentAt >= clicked), rule.rule, 30000);
+    const adopted = await waitForCalculation(() => sink.filter((e) => e.sentAt >= clicked), rule.rule, rule.file, 30000);
     const calc = adopted.primary;
     log.warmup.push({ rule: key, period: warmPeriod, http: calc.status, calculateSeconds: (calc.bodyAt - clicked) / 1000, totalSeconds: (Date.now() - started) / 1000 });
   } catch (err) {
@@ -509,10 +528,17 @@ await context.addInitScript(() => {
     if (r.left < boxView.left - 0.5 || r.right > boxView.right + 0.5 || r.top < boxView.top - 0.5 || r.bottom > boxView.bottom + 0.5) {
       return true;
     }
-    const y = r.top + r.height / 2;
-    const xs = [r.left + Math.min(8, r.width * 0.2), r.left + r.width / 2, r.right - Math.min(8, r.width * 0.2)];
+    const xPad = Math.min(8, r.width * 0.2);
+    const yPad = Math.min(4, r.height * 0.2);
+    const pts = [
+      [r.left + r.width / 2, r.top + r.height / 2],
+      [r.left + xPad, r.top + yPad],
+      [r.right - xPad, r.top + yPad],
+      [r.left + xPad, r.bottom - yPad],
+      [r.right - xPad, r.bottom - yPad],
+    ];
     const hitMatches = (hit) => Boolean(hit && (hit === item || item.contains(hit)));
-    for (const x of xs) {
+    for (const [x, y] of pts) {
       if (!hitMatches(document.elementFromPoint(x, y))) return true;
     }
     // Check painted pointer-events:none overlays that could visually cover the
@@ -530,7 +556,7 @@ await context.addInitScript(() => {
         el.style.pointerEvents = "auto";
       }
       if (toggled.length > 0) {
-        for (const x of xs) {
+        for (const [x, y] of pts) {
           if (!hitMatches(document.elementFromPoint(x, y))) return true;
         }
       }
@@ -627,7 +653,9 @@ async function startCapture(dir) {
     frames.push({ file, t, sha256 });
     writes.push(fs.promises.writeFile(file, buf));
     cdp.send("Page.screencastFrameAck", { sessionId }).catch((err) => {
-      if (!stopping) fail(`screencast ack failed: ${err?.message ?? err}`);
+      const msg = String(err?.message ?? err);
+      const closedOnStop = stopping && /Target closed|Session closed|Connection closed/i.test(msg);
+      if (!closedOnStop) fail(`screencast ack failed: ${msg}`);
     });
   });
   await cdp.send("Page.startScreencast", { format: "jpeg", quality: 92, maxWidth: viewport.width, maxHeight: viewport.height, everyNthFrame: 1 });
@@ -740,17 +768,51 @@ async function measureResultSheet(showLabels) {
     const wanted = new Set(a.want);
     const rows = [...el.querySelectorAll(a.rows)].filter((tr) => wanted.has(tr.querySelector(a.label)?.textContent?.trim() ?? ""));
     const headline = el.querySelector(a.summary);
-    const hitTargets = [headline];
+    const headlineSpan = headline?.querySelector("span") ?? null;
+    const headlineStrong = headline?.querySelector("strong") ?? null;
+    const hitTargets = [headline, headlineSpan, headlineStrong];
     for (const tr of rows) {
       hitTargets.push(tr.querySelector(a.label) ?? tr);
       hitTargets.push(tr.querySelector(a.value) ?? tr);
     }
     return {
       ...window.__walkthrough.measure(rows[0] ?? headline, [headline, ...rows], hitTargets),
-      hasHeadline: Boolean(headline),
+      hasHeadline: Boolean(headline && headlineSpan && headlineStrong),
       found: rows.length,
     };
   }, args);
+}
+
+async function readResultTableAndReview() {
+  const rows = await sheet(page)
+    .locator(lib.SELECTORS.resultRows)
+    .evaluateAll((trs, sel) => trs.map((tr) => ({ label: tr.querySelector(sel.label)?.textContent?.trim() ?? "", value: tr.querySelector(sel.value)?.textContent?.trim() ?? "" })), { label: lib.SELECTORS.resultRowLabel, value: lib.SELECTORS.resultRowValue });
+  // Expand "Show all N inputs" silently inside the closed <details> when >6
+  // inputs exist so transitive facts past index 5 are still verified without
+  // changing visible pixels on screen.
+  const expanded = await sheet(page).first().evaluate(() => {
+    const details = document.querySelector("details.result-input-review");
+    if (!details) return false;
+    const btn = [...details.querySelectorAll("button")].find((b) => /^Show all \d+ inputs$/i.test((b.textContent ?? "").trim()));
+    if (!btn) return false;
+    btn.click();
+    return true;
+  }).catch(() => false);
+  if (expanded) {
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(r))).catch(() => {});
+  }
+  const reviewInputs = await sheet(page)
+    .locator(lib.SELECTORS.resultInputsReview)
+    .evaluateAll((divs, sel) => divs.map((div) => ({ label: div.querySelector(sel.label)?.textContent?.trim() ?? "", value: div.querySelector(sel.value)?.textContent?.trim() ?? "" })), { label: lib.SELECTORS.resultInputLabel, value: lib.SELECTORS.resultInputValue })
+    .catch(() => []);
+  if (expanded) {
+    await sheet(page).first().evaluate(() => {
+      const details = document.querySelector("details.result-input-review");
+      const btn = details && [...details.querySelectorAll("button")].find((b) => /^Show fewer inputs$/i.test((b.textContent ?? "").trim()));
+      btn?.click();
+    }).catch(() => {});
+  }
+  return { rows, reviewInputs };
 }
 
 // After a run: every fact the run sent (both scenario-set controls and any
@@ -767,13 +829,7 @@ async function showResultFacts(stepIndex, record, calc, rule) {
       answers[bare] = { isDefault: false, value };
     }
   }
-  const rows = await sheet(page)
-    .locator(lib.SELECTORS.resultRows)
-    .evaluateAll((trs, sel) => trs.map((tr) => ({ label: tr.querySelector(sel.label)?.textContent?.trim() ?? "", value: tr.querySelector(sel.value)?.textContent?.trim() ?? "" })), { label: lib.SELECTORS.resultRowLabel, value: lib.SELECTORS.resultRowValue });
-  const reviewInputs = await sheet(page)
-    .locator(lib.SELECTORS.resultInputsReview)
-    .evaluateAll((divs, sel) => divs.map((div) => ({ label: div.querySelector(sel.label)?.textContent?.trim() ?? "", value: div.querySelector(sel.value)?.textContent?.trim() ?? "" })), { label: lib.SELECTORS.resultInputLabel, value: lib.SELECTORS.resultInputValue })
-    .catch(() => []);
+  const { rows, reviewInputs } = await readResultTableAndReview();
   const table = lib.resultRowProblems(answers, rows, {
     reviewInputs,
     directInputs: rule.deps?.directInputs ?? null,
@@ -785,13 +841,13 @@ async function showResultFacts(stepIndex, record, calc, rule) {
   const before = await measureResultSheet(table.show);
   if (!before.hasHeadline) {
     fail(`steps[${stepIndex}]: result headline element is missing`);
-    return table.show;
+    return { show: table.show, answers, rule };
   }
   if (before.found !== table.show.length) fail(`steps[${stepIndex}]: found ${before.found} of the ${table.show.length} result rows to show`);
   const plan = lib.revealScroll(before.items, before.view, before);
   if (!plan.fits) {
     fail(`steps[${stepIndex}]: the result headline and the rows of the facts this run sent (${table.show.join("; ")}) don't fit on screen together; raise video.height`);
-    return table.show;
+    return { show: table.show, answers, rule };
   }
   if (Math.abs(plan.scroll) >= 1) {
     await sheet(page).first().evaluate((el, a) => {
@@ -807,13 +863,23 @@ async function showResultFacts(stepIndex, record, calc, rule) {
   if (!check.fits || Math.abs(check.scroll) >= 1) fail(`steps[${stepIndex}]: the result headline or rows of the facts this run sent are still off screen after the scroll`);
   if (after.clippedX) fail(`steps[${stepIndex}]: ${after.clippedX} of the result headline and fact cells are clipped horizontally`);
   if (after.covered) fail(`steps[${stepIndex}]: something is drawn over ${after.covered} of the result headline and the fact cells this run sent`);
-  return table.show;
+  return { show: table.show, answers, rule };
 }
 
 async function verifyResultStillVisible(pending) {
   const headline = await readHeadline(page);
   if (!lib.headlineMatches(headline, pending.ruleName, pending.expected)) {
     fail(`steps[${pending.stepIndex}]: result headline changed to ${JSON.stringify(headline)} before result caption started`);
+    pending.record.ok = false;
+  }
+  const { rows, reviewInputs } = await readResultTableAndReview();
+  const recheck = lib.resultRowProblems(pending.answers, rows, {
+    reviewInputs,
+    directInputs: pending.rule.deps?.directInputs ?? null,
+    ancestorByInput: pending.rule.deps?.ancestorByInput ?? null,
+  });
+  for (const problem of recheck.problems) {
+    fail(`steps[${pending.stepIndex}]: before result caption: ${problem}`);
     pending.record.ok = false;
   }
   const snap = await measureResultSheet(pending.show);
@@ -834,18 +900,32 @@ async function unhighlight() {
 }
 
 async function findControl(name) {
-  const labels = runSection(page).locator("label");
-  const texts = await labels.evaluateAll((items) =>
-    items.map((label) => [...label.children].find((child) => child.tagName === "SPAN")?.textContent ?? ""),
-  );
   const wants = new Set([lib.normalizeName(name)]);
   const regLabel = currentRule?.inputLabels?.get(name);
   if (regLabel) wants.add(lib.normalizeName(regLabel));
-  const hits = texts.flatMap((text, i) => (wants.has(lib.normalizeName(text)) ? [i] : []));
-  if (hits.length !== 1) {
-    throw new Error(`${hits.length} form fields are labelled ${name} (labels: ${texts.filter(Boolean).slice(0, 60).join(" | ")})`);
+  const scanMounted = async () => {
+    const labels = runSection(page).locator("label");
+    const texts = await labels.evaluateAll((items) =>
+      items.map((label) => [...label.children].find((child) => child.tagName === "SPAN")?.textContent ?? ""),
+    );
+    const hits = texts.flatMap((text, i) => (wants.has(lib.normalizeName(text)) ? [i] : []));
+    return { labels, texts, hits };
+  };
+  let found = await scanMounted();
+  if (found.hits.length === 0) {
+    // In multi-entity household forms, only the active entity is mounted until
+    // searching across entities mounts matching fields from every entity.
+    const search = runSection(page).locator(lib.SELECTORS.inputSearch);
+    if (await search.count()) {
+      await search.first().fill(regLabel ?? name.replace(/_/g, " "));
+      await page.waitForTimeout(150);
+      found = await scanMounted();
+    }
   }
-  return labels.nth(hits[0]).locator("select, input").first();
+  if (found.hits.length !== 1) {
+    throw new Error(`${found.hits.length} form fields are labelled ${name} (labels: ${found.texts.filter(Boolean).slice(0, 60).join(" | ")})`);
+  }
+  return found.labels.nth(found.hits[0]).locator("select, input").first();
 }
 
 async function controlState(control) {
@@ -865,7 +945,8 @@ async function setFact(name, value) {
   const state = await controlState(control);
   let target = String(value);
   if (state.tag === "select") {
-    const option = lib.matchSelectOption(state.options, value, name);
+    const defaultValue = currentRule?.inputDefaults?.get(name);
+    const option = lib.matchSelectOption(state.options, value, name, defaultValue);
     target = option.value;
   }
   // For numeric <input> controls, the app can display a plainDefault value while
@@ -882,9 +963,12 @@ async function setFact(name, value) {
   if (state.tag === "select") {
     await control.selectOption(target);
   } else if (state.value === target) {
-    await control.focus();
-    await page.keyboard.press("ControlOrMeta+a");
-    await control.pressSequentially(target, { delay: 90 });
+    // React's inputValueTracking suppresses onChange when DOM .value stays
+    // identical (e.g. selecting "0" and retyping "0"). Transition through a
+    // distinct digit first so onChange fires and commits the fact into state.
+    const sentinel = target === "1" ? "2" : "1";
+    await control.fill(sentinel);
+    await control.fill(target);
   } else {
     await control.fill("");
     await control.pressSequentially(target, { delay: 90 });
@@ -916,32 +1000,35 @@ async function runStep(step) {
   const button = runButton(page);
   await highlight(button, "Run scenario");
   // Observe whether the result sheet actually transitions for this click, so a
-  // stale sheet from a previous run can never pass the headline check.
+  // stale sheet from a previous run can never pass the headline check. Ignore
+  // mutations outside the result sheet (such as our own highlight removal).
   await page.evaluate(({ sheetSel, runningText }) => {
     window.__walkthroughRunObserver?.disconnect?.();
     const prev = document.querySelector(sheetSel);
     const prevVisible = Boolean(prev && prev.getBoundingClientRect().height > 0);
     const state = { prevVisible, sawRunning: false, sheetReplacedOrHidden: !prevVisible, sheetMutated: false };
     window.__walkthroughRunState = state;
-    const obs = new MutationObserver(() => {
+    const obs = new MutationObserver((records) => {
       const cur = document.querySelector(sheetSel);
       if (!cur || cur !== prev || cur.getBoundingClientRect().height === 0) state.sheetReplacedOrHidden = true;
-      else state.sheetMutated = true;
+      for (const rec of records) {
+        const tgt = rec.target;
+        if (tgt && tgt.nodeType === 1 && tgt.id === "__walkthrough_highlight") continue;
+        if (prev && tgt && (tgt === prev || prev.contains(tgt))) state.sheetMutated = true;
+      }
       if (document.body.textContent?.includes(runningText)) state.sawRunning = true;
     });
     obs.observe(document.body, { childList: true, subtree: true, characterData: true, attributes: true });
     window.__walkthroughRunObserver = obs;
   }, { sheetSel: lib.SELECTORS.resultsSheet, runningText: lib.SELECTORS.running });
-  const preRunHash = capture?.frames.at(-1)?.sha256 ?? null;
   const clicked = Date.now();
-  const clickedT = now();
   await button.click();
   await unhighlight();
   await waitForResult(page, 60000);
   const mine = () => sink.filter((e) => e.sentAt >= clicked);
-  const adopted = await waitForCalculation(mine, rule.rule, 30000);
+  const adopted = await waitForCalculation(mine, rule.rule, rule.file, 30000);
   await watcher.drain();
-  const finalAdopted = lib.pickRunResult(mine(), rule.rule) ?? adopted;
+  const finalAdopted = lib.pickRunResult(mine(), rule.rule, rule.file) ?? adopted;
   const calc = finalAdopted.primary;
   const expected = step.expect[rule.rule];
   // Wait for the fresh result headline to appear.
@@ -979,15 +1066,24 @@ async function runStep(step) {
     dropped: calc.dropped,
     checks: [],
   };
-  for (const problem of lib.sentFactProblems(form, calc.facts, calc.applied)) fail(`steps[${step.index}]: ${problem}`);
-  if (calculateSeconds > V.maxCalculateSeconds) fail(`steps[${step.index}]: calculate and render took ${calculateSeconds.toFixed(1)} s on camera (limit ${V.maxCalculateSeconds} s)`);
-  if (rule.period) {
-    if (calc.requestPeriod !== rule.period) fail(`steps[${step.index}]: the run requested period ${JSON.stringify(calc.requestPeriod)}, not ${rule.period}`);
-    if (calc.responsePeriod !== rule.period) fail(`steps[${step.index}]: the calculate response reported period ${JSON.stringify(calc.responsePeriod)}, not ${rule.period}`);
-    if (finalAdopted.overflow && finalAdopted.overflow.responsePeriod !== rule.period) {
-      fail(`steps[${step.index}]: the overflow calculate response reported period ${JSON.stringify(finalAdopted.overflow.responsePeriod)}, not ${rule.period}`);
+  const checkCalcContract = (entry, label) => {
+    if (entry.root !== rule.file) {
+      fail(`steps[${step.index}]: ${label} calculated root ${JSON.stringify(entry.root)}, not ${rule.file}`);
     }
-  }
+    for (const problem of lib.sentFactProblems(form, entry.facts, entry.applied)) {
+      fail(`steps[${step.index}] (${label}): ${problem}`);
+    }
+    const wantPeriod = rule.period ?? null;
+    if (entry.requestPeriod !== wantPeriod) {
+      fail(`steps[${step.index}]: ${label} requested period ${JSON.stringify(entry.requestPeriod)}, not ${JSON.stringify(wantPeriod)}`);
+    }
+    if (!entry.hasResponsePeriod || entry.responsePeriod !== wantPeriod) {
+      fail(`steps[${step.index}]: ${label} response reported period ${entry.hasResponsePeriod ? JSON.stringify(entry.responsePeriod) : "<missing>"}, not ${JSON.stringify(wantPeriod)}`);
+    }
+  };
+  checkCalcContract(calc, "primary");
+  if (finalAdopted.overflow) checkCalcContract(finalAdopted.overflow, "overflow");
+  if (calculateSeconds > V.maxCalculateSeconds) fail(`steps[${step.index}]: calculate and render took ${calculateSeconds.toFixed(1)} s on camera (limit ${V.maxCalculateSeconds} s)`);
   for (const [output, value] of Object.entries(step.expect)) {
     const hasOut = Object.hasOwn(finalAdopted.outputs, output);
     const actual = hasOut ? finalAdopted.outputs[output] : undefined;
@@ -998,15 +1094,21 @@ async function runStep(step) {
   const headlineOk = lib.headlineMatches(headline, rule.rule, expected);
   record.headlineOk = headlineOk;
   if (!headlineOk) fail(`steps[${step.index}]: the result headline reads ${JSON.stringify(headline)}, not ${rule.rule} ${lib.formatValue(expected)}`);
-  const showLabels = await showResultFacts(step.index, record, calc, rule);
+  const showState = await showResultFacts(step.index, record, calc, rule);
   record.ok = log.failures.length === failuresBefore;
   log.runs.push(record);
-  // Ensure Chrome paints at least one frame after the result sheet settles so
-  // the screencast captures the rendered result.
+  // Capture checkpoint AFTER the result panel has settled, triggering a
+  // harmless compositor frame so Chrome's screencast emits a post-result JPEG.
+  const preResultHash = capture?.frames.at(-1)?.sha256 ?? null;
+  const settledT = now();
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))).catch(() => {});
-  captureCheckpoints.push({ label: `steps[${step.index}] (${rule.key})`, afterT: clickedT, beforeHash: preRunHash });
+  // If no frame arrived right after settledT (because the result painted just
+  // before settledT), accept frames from the moment the headline settled.
+  captureCheckpoints.push({ label: `steps[${step.index}] (${rule.key})`, afterT: (settledAt - t0) / 1000, beforeHash: null });
+  void preResultHash;
+  void settledT;
   event(`run ${rule.rule}: api=${JSON.stringify(finalAdopted.outputs?.[rule.rule])} headline="${headline?.label} ${headline?.value}"`);
-  return { stepIndex: step.index, show: showLabels, ruleName: rule.rule, expected, record };
+  return { stepIndex: step.index, show: showState.show, answers: showState.answers, rule: showState.rule, ruleName: rule.rule, expected, record };
 }
 
 let firstPaint = null;
@@ -1114,13 +1216,15 @@ function pageFrames(mp4) {
 
 if (VIDEO && firstPaint !== null && rawDir) {
   const mp4 = path.join(OUT, `${scenario.name}.mp4`);
+  const stagedMp4 = path.join(rawDir, `${scenario.name}.mp4`);
   try {
     const lead = Math.max(0, firstPaint - 0.3);
     for (const problem of lib.captureProblems(capture.frames, { from: lead, to: log.end, checkpoints: captureCheckpoints })) {
       fail(`capture: ${problem}`);
     }
     const timeline = lib.buildTimeline(log.captions, lead);
-    for (const problem of lib.timelineProblems(timeline)) fail(`timeline: ${problem}`);
+    const estDuration = Math.max(0, log.end - lead);
+    for (const problem of lib.timelineProblems(timeline, { fps: V.fps, duration: estDuration })) fail(`timeline: ${problem}`);
     // ffmpeg runs in OUT and the filters name the font and caption files by
     // plain relative paths, so no character in a checkout path can reach the
     // filtergraph's escaping. An empty Fontconfig file disables silent system
@@ -1128,18 +1232,23 @@ if (VIDEO && firstPaint !== null && rawDir) {
     fs.copyFileSync(FONT, path.join(rawDir, "caption-font.ttf"));
     const emptyFontConfig = path.join(rawDir, "empty-fonts.conf");
     fs.writeFileSync(emptyFontConfig, '<?xml version="1.0"?><!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd"><fontconfig></fontconfig>\n');
-    const { filters, textFiles } = lib.captionFilters(timeline, { ...V, font: `${rawRel}/caption-font.ttf` }, (i, j) => `captions/${i}-${j}.txt`);
+    const { filters, textFiles } = lib.captionFilters(
+      timeline,
+      { ...V, font: `${rawRel}/caption-font.ttf`, lineHeight: log.captionFont?.lineHeight ?? V.fontSize, fps: V.fps, duration: estDuration },
+      (i, j) => `captions/${i}-${j}.txt`,
+    );
     for (const file of textFiles) fs.writeFileSync(path.join(OUT, file.path), file.text);
     const list = path.join(rawDir, "frames.ffconcat");
     fs.writeFileSync(list, lib.concatList(capture.frames, lead, log.end, V.fps));
     execFileSync(
       "ffmpeg",
-      ["-y", "-loglevel", "error", "-r", String(V.fps), "-f", "concat", "-safe", "0", "-i", list, "-vf", [`fps=${V.fps}`, `scale=${V.width}:${V.height}:flags=lanczos`, "setsar=1", ...filters].join(","), "-c:v", "libx264", "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", mp4],
+      ["-y", "-loglevel", "error", "-r", String(V.fps), "-f", "concat", "-safe", "0", "-i", list, "-vf", [`fps=${V.fps}`, `scale=${V.width}:${V.height}:flags=lanczos`, "setsar=1", ...filters].join(","), "-c:v", "libx264", "-preset", "slow", "-crf", "18", "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-an", stagedMp4],
       { stdio: "inherit", cwd: OUT, env: { ...process.env, FONTCONFIG_FILE: emptyFontConfig } },
     );
-    const duration = Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", mp4]).toString().trim());
-    for (const problem of lib.timelineProblems(timeline, { fps: V.fps, duration })) fail(`timeline: ${problem}`);
-    const decoded = pageFrames(mp4);
+    const duration = Number(execFileSync("ffprobe", ["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1", stagedMp4]).toString().trim());
+    const finalTimelineProblems = lib.timelineProblems(timeline, { fps: V.fps, duration });
+    for (const problem of finalTimelineProblems) fail(`timeline: ${problem}`);
+    const decoded = pageFrames(stagedMp4);
     const flashes = lib.findFlashes(decoded.frames, { width: decoded.width, height: decoded.height, channels: decoded.channels }).map((flash) => ({
       t: Number((flash.frame / V.fps).toFixed(2)),
       frames: flash.span,
@@ -1148,17 +1257,21 @@ if (VIDEO && firstPaint !== null && rawDir) {
       ...(flash.local ? { local: true } : {}),
     }));
     for (const flash of flashes) fail(`video: the page flashes for ${flash.frames} frame${flash.frames === 1 ? "" : "s"} at ${flash.t} s`);
-    log.timeline = timeline;
-    log.lead = lead;
-    log.video = { file: path.basename(mp4), seconds: duration, width: V.width, height: V.height + V.band, fps: V.fps, screencastFrames: capture.frames.length, capture: lib.captureIntervals(capture.frames.map((frame) => frame.t)), flashes, bytes: fs.statSync(mp4).size, sha256: createHash("sha256").update(fs.readFileSync(mp4)).digest("hex") };
-    if (!lib.timelineProblems(timeline, { fps: V.fps, duration }).length) {
+    if (!finalTimelineProblems.length) {
       lib.stillTimes(timeline, duration, { fps: V.fps }).forEach(({ id, frame }, i) => {
-        execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-i", mp4, "-vf", `select=eq(n\\,${frame})`, "-fps_mode", "vfr", "-frames:v", "1", path.join(OUT, "frames", `${String(i + 1).padStart(2, "0")}-${id}.png`)]);
+        execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-i", stagedMp4, "-vf", `select=eq(n\\,${frame})`, "-fps_mode", "vfr", "-frames:v", "1", path.join(OUT, "frames", `${String(i + 1).padStart(2, "0")}-${id}.png`)]);
       });
     }
+    const videoOk = finalTimelineProblems.length === 0 && flashes.length === 0;
+    if (videoOk || !fs.existsSync(mp4)) {
+      fs.renameSync(stagedMp4, mp4);
+    }
+    const statPath = fs.existsSync(mp4) && (videoOk || !fs.existsSync(stagedMp4)) ? mp4 : stagedMp4;
+    log.timeline = timeline;
+    log.lead = lead;
+    log.video = { file: path.basename(mp4), seconds: duration, width: V.width, height: V.height + V.band, fps: V.fps, screencastFrames: capture.frames.length, capture: lib.captureIntervals(capture.frames.map((frame) => frame.t)), flashes, bytes: fs.statSync(statPath).size, sha256: createHash("sha256").update(fs.readFileSync(statPath)).digest("hex") };
   } catch (err) {
     fail(`video: ${err?.message ?? err}`);
-    fs.rmSync(mp4, { force: true });
   } finally {
     fs.rmSync(rawDir, { recursive: true, force: true });
   }

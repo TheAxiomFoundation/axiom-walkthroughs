@@ -94,12 +94,15 @@ describe("the app DOM the recorder drives", () => {
 
   it.skipIf(!HAVE_APP)("keeps the nested selector structures the recorder queries", () => {
     const resultExplanation = fs.readFileSync(path.join(APP, "src/components/axiom/graph-viewer/result-explanation.tsx"), "utf8");
-    expect(resultExplanation).toMatch(/<section className="result-overview"[^>]*>[\s\S]*?<tbody>[\s\S]*?<tr[^>]*><th scope="row"><span>\{label\(key\)\}<\/span>[\s\S]*?<td className="result-calculation-value">\{format\(displayValue\(key\)\)\}<\/td>/);
-    expect(resultExplanation).toMatch(/<details className="result-review-section result-input-review">[\s\S]*?<section aria-label="Inputs to review">[\s\S]*?<div className="result-input" key=\{inputId\}><span>[\s\S]*?<\/span><strong>\{format\(displayValue\(inputId\)\)\}<\/strong>/);
+    const overviewBlock = resultExplanation.match(/<section className="result-overview"[^>]*>([\s\S]*?)<\/section>/)?.[1] ?? "";
+    expect(overviewBlock).toMatch(/<tbody>[\s\S]*?<tr[^>]*><th scope="row"><span>\{label\(key\)\}<\/span>[\s\S]*?<td className="result-calculation-value">\{format\(displayValue\(key\)\)\}<\/td>/);
+    const reviewBlock = resultExplanation.match(/<details className="result-review-section result-input-review">([\s\S]*?)<\/details>/)?.[1] ?? "";
+    expect(reviewBlock).toMatch(/<section aria-label="Inputs to review">[\s\S]*?<div className="result-input" key=\{inputId\}><span>[\s\S]*?<\/span><strong>\{format\(displayValue\(inputId\)\)\}<\/strong>[\s\S]*?<\/section>/);
     expect(resultExplanation).toMatch(/<h3 className="result-summary"><span>\{label\}<\/span><strong>\{format\(displayValue\(id\)\)\}<\/strong><\/h3>/);
 
     const ruleWorkspace = fs.readFileSync(path.join(APP, "src/components/axiom/graph-viewer/rule-workspace.tsx"), "utf8");
-    expect(ruleWorkspace).toMatch(/<nav[^>]*aria-label="Workspace views"[^>]*>[\s\S]*?<button[\s\S]*?<\/nav>/);
+    const navBlock = ruleWorkspace.match(/<nav[^>]*aria-label="Workspace views"[^>]*>([\s\S]*?)<\/nav>/)?.[1] ?? "";
+    expect(navBlock).toContain("<button");
 
     const composer = fs.readFileSync(path.join(APP, "src/components/axiom/graph-viewer/household-composer.tsx"), "utf8");
     expect(composer).toMatch(/<label key=\{\`\$\{item\.id\}:\$\{field\.name\}\`\}><span>\{humanizeRuleName\(field\.label\)\}<\/span>\{renderControl\(field, item\.member\)\}<\/label>/);
@@ -394,6 +397,13 @@ describe("compose graphs", () => {
     ];
     expect(matchSelectOption(boolOptions, false, "flag")).toEqual({ value: "", label: "default — false" });
     expect(matchSelectOption(boolOptions, true, "flag")).toEqual({ value: "true", label: "true" });
+    // Enum numeric default code 1 folded into value="" with label "Tier A", while code 2 has label "1".
+    const foldedDefault = [
+      { value: "", label: "default — Tier A" },
+      { value: "2", label: "1" },
+    ];
+    expect(matchSelectOption(foldedDefault, 1, "tier", 1)).toEqual({ value: "", label: "default — Tier A" });
+    expect(matchSelectOption(foldedDefault, "1", "tier", 1)).toEqual({ value: "2", label: "1" });
   });
 });
 
@@ -404,26 +414,43 @@ describe("results", () => {
       { label: "Physical Mental Or Behavioral Health Condition Significantly Impairs Ability", value: "Not reported" },
       { label: "Individual Has Serious Or Complex Medical Condition", value: "True" },
       { label: "Household Income", value: "1,500" },
+      { label: "Tiny Rate", value: "1e-7" },
+      { label: "Malformed Zero", value: "0,," },
       { label: "Blank Value", value: "" },
       { label: "Time Barred Debt", value: "True" },
     ];
 
-    it("shows each sent fact's row and its value", () => {
-      const out = resultRowProblems({ "Individual Has Serious Or Complex Medical Condition": controlAnswer("true"), household_income: controlAnswer("1500") }, rows);
-      expect(out).toEqual({ problems: [], show: ["Individual Has Serious Or Complex Medical Condition", "Household Income"], notReported: [], missing: [], transitive: [] });
+    it("shows each sent fact's row and its value (including scientific notation)", () => {
+      const out = resultRowProblems(
+        {
+          "Individual Has Serious Or Complex Medical Condition": controlAnswer("true"),
+          household_income: controlAnswer("1500"),
+          tiny_rate: controlAnswer("1e-7"),
+        },
+        rows,
+      );
+      expect(out).toEqual({
+        problems: [],
+        show: ["Individual Has Serious Or Complex Medical Condition", "Household Income", "Tiny Rate"],
+        notReported: [],
+        missing: [],
+        transitive: [],
+      });
     });
 
-    it("fails a sent fact whose row shows another value or a blank cell for zero", () => {
+    it("fails a sent fact whose row shows another value, a blank cell, or malformed commas", () => {
       const out = resultRowProblems(
         {
           physical_mental_or_behavioral_health_condition_significantly_impairs_ability: controlAnswer("true"),
           blank_value: controlAnswer("0"),
+          malformed_zero: controlAnswer("0"),
         },
         rows,
       );
       expect(out.problems).toEqual([
         expect.stringContaining('shows "Not reported", not "True"'),
         expect.stringContaining('shows "", not "0"'),
+        expect.stringContaining('shows "0,,", not "0"'),
       ]);
     });
 
@@ -471,6 +498,18 @@ describe("results", () => {
         missing: [],
         transitive: ["applicable_statute_of_limitations_has_expired"],
       });
+
+      // Transitive fact with missing parent overview row MUST fail.
+      const missingAncestor = resultRowProblems(
+        { applicable_statute_of_limitations_has_expired: controlAnswer("true") },
+        rows,
+        {
+          reviewInputs: [{ label: "Applicable Statute Of Limitations Has Expired", value: "True" }],
+          directInputs: new Set(["debt_collector_action_concerns_consumer"]),
+          ancestorByInput: new Map([["applicable_statute_of_limitations_has_expired", new Set(["nonexistent_parent"])]]),
+        },
+      );
+      expect(missingAncestor.problems).toEqual([expect.stringContaining("no unique parent row in Calculation overview")]);
 
       // Transitive fact missing from Inputs to review too MUST fail.
       const transitiveMissing = resultRowProblems(
@@ -549,16 +588,27 @@ describe("results", () => {
     expect(adopted?.outputs).toEqual({ x: true });
     expect(Object.hasOwn(adopted?.outputs ?? {}, "y")).toBe(false);
 
-    // Saved early root-only fallback before failed probes/retry never adopts a chunk probe.
+    // Saved early root-only fallback before failed probes/retry never adopts a secondary-only chunk probe as overflow.
     const earlyRoot = { sentAt: 2, status: 200, variables: ["x"], outputs: { x: true } };
-    const probe2 = { sentAt: 3, status: 200, variables: ["x", "y"], outputs: { x: false, y: 99 } };
+    const secProbe = { sentAt: 3, status: 200, variables: ["y"], outputs: { y: 99 } };
     const retryFail = { sentAt: 4, status: 500, variables: ["x", "y"], outputs: null };
-    expect(pickCalculation([initialFail, earlyRoot, probe2, retryFail], "x")).toBe(earlyRoot);
+    const earlyAdopted = pickRunResult([initialFail, earlyRoot, secProbe, retryFail], "x");
+    expect(earlyAdopted?.primary).toBe(earlyRoot);
+    expect(earlyAdopted?.overflow).toBeNull();
+    expect(earlyAdopted?.outputs).toEqual({ x: true });
 
-    // Primary success + disjoint overflow batch merges overflow outputs.
+    // Primary success + disjoint overflow batch merges overflow outputs with primary precedence on overlap.
     const primary = { sentAt: 10, status: 200, variables: ["x", "a"], outputs: { x: true, a: 1 } };
-    const overflow = { sentAt: 11, status: 200, variables: ["b"], outputs: { b: 2 } };
+    const overflow = { sentAt: 11, status: 200, variables: ["b"], outputs: { b: 2, a: 999 } };
     expect(pickRunResult([primary, overflow], "x")).toEqual({ primary, overflow, outputs: { x: true, a: 1, b: 2 } });
+
+    // Failed optional overflow must NOT lose a valid traced primary.
+    const failedOverflow = { sentAt: 12, status: 500, variables: ["b"], outputs: null };
+    expect(pickRunResult([primary, failedOverflow], "x")).toEqual({ primary, overflow: null, outputs: { x: true, a: 1 } });
+
+    // Root filtering rejects responses from a different file.
+    const wrongRoot = { sentAt: 10, status: 200, root: "us:other/file", variables: ["x"], outputs: { x: true } };
+    expect(pickRunResult([wrongRoot], "x", "us:expected/file")).toBeNull();
 
     // Traced success followed only by single-root coverage verification keeps traced response.
     const traced = { sentAt: 20, status: 200, variables: ["x", "y"], outputs: { x: false, y: 1 } };
@@ -595,15 +645,26 @@ describe("results", () => {
     expect(sentFactProblems(form, sent, ["years_in_recovery"])).toEqual([
       "individual_has_serious_or_complex_medical_condition: the run sent it, but the engine didn't apply it",
     ]);
+    // Conflicting bare and qualified keys for the same fact must fail.
+    expect(
+      sentFactProblems(
+        { x: { isDefault: false, value: true } },
+        { "us:f#input.x": false, x: true },
+        ["x"],
+      ),
+    ).toEqual([
+      expect.stringContaining("duplicate/conflicting keys"),
+      expect.stringContaining("the run sent false"),
+    ]);
   });
 
   it("leave enough room under the calculate rate limit for the full recovery budget", () => {
     const now = 100_000;
-    // Default reserve is 13 out of 20 (allowed = 7).
-    const times = Array.from({ length: 7 }, (_, i) => now - 30_000 + i * 1000);
+    // Default reserve is 14 out of 20 (allowed = 6).
+    const times = Array.from({ length: 6 }, (_, i) => now - 30_000 + i * 1000);
     expect(rateWait(times, now)).toBe(0);
     times.push(now - 1000);
-    // 8 in the window: wait for the oldest to leave it.
+    // 7 in the window: wait for the oldest to leave it.
     expect(rateWait(times, now)).toBe(30_050);
     expect(rateWait([now - 61_000, now - 60_500], now)).toBe(0);
   });
@@ -654,8 +715,19 @@ describe("captions", () => {
     ]);
   });
 
-  it("drop a caption replaced at once", () => {
-    expect(buildTimeline([{ id: "a", text: "A", start: 2 }, { id: "b", text: "B", start: 2 }], 0)).toEqual([{ id: "b", text: "B", from: 2, to: null }]);
+  it("preserve zero-duration captions so timelineProblems flags them", () => {
+    const tl = buildTimeline([{ id: "a", text: "A", start: 2 }, { id: "b", text: "B", start: 2 }], 0);
+    expect(tl).toEqual([{ id: "a", text: "A", from: 2, to: 2 }, { id: "b", text: "B", from: 2, to: null }]);
+    expect(timelineProblems(tl, { fps: 25, duration: 5 })).toEqual([
+      "a: ends at 2 before it starts at 2",
+      expect.stringContaining("has no output frame at 25 fps"),
+    ]);
+  });
+
+  it("burn in with exact integer frame bounds when fps is given", () => {
+    const tl = [{ id: "exact", text: "X", from: 1.85, to: 1.86 }];
+    const { filters } = captionFilters(tl, { ...DEFAULTS, font: "/f.ttf", fps: 60, duration: 2 }, (i, j) => `/c/${i}-${j}.txt`);
+    expect(filters[2]).toContain("enable='between(n,111,111)'");
   });
 
   it("burn in with ffmpeg drawtext, one caption per frame", () => {
@@ -669,11 +741,12 @@ describe("captions", () => {
     expect(filters[1]).toBe("drawbox=x=0:y=720:w=1280:h=4:color=0x92400e:t=fill");
     const text = filters.slice(2);
     expect(textFiles.map((file) => file.text)).toEqual(["12 CFR 1006.26(b):", "suing or threatening to sue over a time-barred debt", "Done"]);
-    expect(text[0]).toContain("enable='gte(t,0.300)*lt(t,5.000)'");
+    // At DEFAULTS.fps = 25, [0.3, 5.0) is frames 8..124 and [5.0, end) is frames >= 125.
+    expect(text[0]).toContain("enable='between(n,8,124)'");
     // Escaped for both levels ffmpeg unescapes inside -vf.
     expect(text[0]).toContain(String.raw`fontfile=/fonts/Bold\\: A.ttf`);
     expect(text.every((filter) => filter.startsWith("drawtext=") && filter.includes("expansion=none") && filter.includes("fontcolor=0xfaf9f6"))).toBe(true);
-    expect(text[2]).toContain("enable='gte(t,5.000)'");
+    expect(text[2]).toContain("enable='gte(n,125)'");
     // Two lines of 30 px with a 10 px gap, centred in the 106 px under the rule.
     expect(text[0]).toContain(":y=742:");
     expect(text[1]).toContain(":y=782:");
@@ -813,22 +886,24 @@ describe("video", () => {
     const chromaFlash = rgbFrame(180, 106, 128); // ~same luma, visible magenta/red tint
     expect(findFlashes([neutral, chromaFlash, neutral], { width: 16, height: 16, channels: 3 })).toHaveLength(1);
 
-    // Small 9-pixel full-brightness transient in a 160x90 RGB24 frame.
+    // Small 9-pixel full-brightness transient in a 160x90 RGB24 frame — both interior and straddling a tile boundary (7,7).
     const w = 160;
     const h = 90;
     const baseRgb = new Uint8Array(w * h * 3).fill(20);
-    const blipRgb = new Uint8Array(baseRgb);
-    for (let y = 0; y < 3; y++) {
-      for (let x = 0; x < 3; x++) {
-        const idx = (y * w + x) * 3;
-        blipRgb[idx] = 255;
-        blipRgb[idx + 1] = 255;
-        blipRgb[idx + 2] = 255;
+    for (const [ox, oy] of [[2, 2], [7, 7]]) {
+      const blipRgb = new Uint8Array(baseRgb);
+      for (let y = oy; y < oy + 3; y++) {
+        for (let x = ox; x < ox + 3; x++) {
+          const idx = (y * w + x) * 3;
+          blipRgb[idx] = 200;
+          blipRgb[idx + 1] = 200;
+          blipRgb[idx + 2] = 200;
+        }
       }
+      const localHits = findFlashes([baseRgb, blipRgb, baseRgb], { width: w, height: h, channels: 3 });
+      expect(localHits).toHaveLength(1);
+      expect(localHits[0].local).toBe(true);
     }
-    const localHits = findFlashes([baseRgb, blipRgb, baseRgb], { width: w, height: h, channels: 3 });
-    expect(localHits).toHaveLength(1);
-    expect(localHits[0].local).toBe(true);
 
     // Smooth scrolling produces 0 flashes, while a flash during scrolling is caught.
     const scrollBar = (row: number) => {

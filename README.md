@@ -134,7 +134,7 @@ another. A missing font fails the take; there is no fallback face.
   recorded run that takes longer than 6 seconds end-to-end (click through
   calculate response and rendered headline) fails the take.
 - Runs wait for room under the calculate API's limit of 20 requests a minute
-  (reserving 13 slots for the app's worst-case recovery path, and sharing
+  (reserving 14 slots for the app's worst-case recovery path, and sharing
   request history across scenarios via `--rate-log`). Any HTTP 429 fails
   immediately on response headers.
 - Each run: the adopted calculate answer (never a discarded chunk probe) and
@@ -160,10 +160,10 @@ another. A missing font fails the take; there is no fallback face.
   in `lib.mjs`), so it reads as a scroll, not a jump, and moves evenly from
   frame to frame; nested scroll containers that still leave the control off
   screen fall back to `scrollIntoView`.
-- Caption windows are half-open (`gte(t,from)*lt(t,to)`), so no frame shows
-  two captions, and every caption window must cover at least one output frame
-  at `video.fps`; each still is extracted from an exact frame inside its
-  window.
+- Caption windows are half-open and bound to exact integer output frame indices
+  (`between(n,first,last)` / `gte(n,first)` at `video.fps`), so no frame shows
+  two captions, every caption window covers at least one output frame, and each
+  still is extracted from an exact frame inside its window.
 - The video is built from Chrome's screencast frames (a JPEG each time the
   page changes, stamped with when Chrome drew it) sampled at exact `video.fps`
   intervals, not Playwright's `recordVideo`, whose VP8 keyframes washed the
@@ -188,10 +188,11 @@ bun run test
 CI (`.github/workflows/test.yml`) runs the tests on pushes to `main`, pull
 requests, manual dispatch, and a daily schedule against axiom.org's master.
 `.github/workflows/record.yml` records every `regression: true` scenario
-against production on recorder pull requests, manual dispatch, and a daily
-schedule (best-effort under GitHub Actions scheduling). Failed takes upload
-diagnostics under `failed-walkthrough-<run id>` rather than the passing
-`walkthrough-<run id>` artifact name.
+against production on recorder pull requests and on a daily schedule
+(best-effort under GitHub Actions scheduling), and records the single supplied
+scenario path on manual dispatch. Failed takes upload diagnostics under
+`failed-walkthrough-<run id>` rather than the passing `walkthrough-<run id>`
+artifact name.
 
 The recorder came from axiom.org#437, closed unmerged at 718453e1 when it
 moved here.
