@@ -1240,13 +1240,68 @@ export function frameDiff(a, b) {
   return sum / a.length;
 }
 
+function tileDiffAt(a, ay, b, by, tx, xEnd, h, width, channels) {
+  let sum = 0;
+  let count = 0;
+  for (let row = 0; row < h; row++) {
+    const ya = ay + row;
+    const yb = by + row;
+    for (let x = tx; x < xEnd; x++) {
+      const ba = (ya * width + x) * channels;
+      const bb = (yb * width + x) * channels;
+      for (let c = 0; c < channels; c++) {
+        sum += Math.abs(a[ba + c] - b[bb + c]);
+        count++;
+      }
+    }
+  }
+  return count ? sum / count : 0;
+}
+
+function tileDiffHalfAt(a, ay, b, by, tx, xEnd, h, width, channels) {
+  let sum = 0;
+  let count = 0;
+  for (let row = 0; row < h; row++) {
+    const ya = ay + row;
+    const yb0 = by + row;
+    const yb1 = yb0 + 1;
+    for (let x = tx; x < xEnd; x++) {
+      const ba = (ya * width + x) * channels;
+      const bb0 = (yb0 * width + x) * channels;
+      const bb1 = (yb1 * width + x) * channels;
+      for (let c = 0; c < channels; c++) {
+        sum += Math.abs(a[ba + c] - 0.5 * (b[bb0 + c] + b[bb1 + c]));
+        count++;
+      }
+    }
+  }
+  return count ? sum / count : 0;
+}
+
+function matchesVerticalScroll(prev, mid, next, tx, ty, xEnd, yEnd, width, height, channels, maxDiff) {
+  const th = yEnd - ty;
+  for (let dy = -16; dy <= 16; dy++) {
+    if (dy === 0) continue;
+    const sy = ty + dy;
+    if (sy < 0 || sy + th > height) continue;
+    if (tileDiffAt(mid, ty, prev, sy, tx, xEnd, th, width, channels) < maxDiff) return true;
+    if (tileDiffAt(mid, ty, next, sy, tx, xEnd, th, width, channels) < maxDiff) return true;
+    if (sy + th + 1 <= height) {
+      if (tileDiffHalfAt(mid, ty, prev, sy, tx, xEnd, th, width, channels) < maxDiff) return true;
+      if (tileDiffHalfAt(mid, ty, next, sy, tx, xEnd, th, width, channels) < maxDiff) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Maximum mean-absolute difference across `tileSize x tileSize` blocks in an
  * interleaved image (`width * height * channels`). Catches small localized
  * transients (such as a 9-pixel bright flash) that average below a whole-frame
- * threshold.
+ * threshold. During scrolling (`scrolling = true`), ignores tiles whose
+ * transient content simply translated vertically from `prev` and into `next`.
  */
-function maxTileFlash(prev, mid, next, width, height, channels, tileSize, tileThreshold, ratio) {
+function maxTileFlash(prev, mid, next, width, height, channels, tileSize, tileThreshold, ratio, scrolling) {
   let worst = null;
   for (let ty = 0; ty < height; ty += tileSize) {
     const yEnd = Math.min(height, ty + tileSize);
@@ -1276,6 +1331,9 @@ function maxTileFlash(prev, mid, next, width, height, channels, tileSize, tileTh
       const back = sumBack / count;
       const edge = Math.min(diffIn, diffOut);
       if (edge >= tileThreshold && back < edge * ratio) {
+        if (scrolling && matchesVerticalScroll(prev, mid, next, tx, ty, xEnd, yEnd, width, height, channels, edge * 0.5)) {
+          continue;
+        }
         if (!worst || edge > worst.diff) worst = { diff: edge, back, local: true };
       }
     }
@@ -1309,7 +1367,8 @@ export function findFlashes(frames, { threshold = 0.3, ratio = 0.3, width = null
         break;
       }
       if (checkTiles) {
-        const local = maxTileFlash(frames[i - 1], frames[i], frames[j], width, height, channels, tileSize, tileThreshold, ratio);
+        const scrolling = back >= 1.0;
+        const local = maxTileFlash(frames[i - 1], frames[i], frames[j], width, height, channels, tileSize, tileThreshold, ratio, scrolling);
         if (local) {
           matched = { frame: i, span, diff: local.diff, back: local.back, local: true };
           break;

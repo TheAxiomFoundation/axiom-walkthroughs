@@ -845,6 +845,17 @@ describe("video", () => {
     expect(findFlashes(smooth, { width: 16, height: 16, channels: 3 })).toEqual([]);
     const scrollWithFlash = [scrollBar(2), rgbFrame(0, 0, 0), scrollBar(4), scrollBar(5)];
     expect(findFlashes(scrollWithFlash, { width: 16, height: 16, channels: 3 })).toHaveLength(1);
+    // A localized 9-pixel transient during scrolling is still caught (does not match any shifted tile).
+    const scrollBlip = new Uint8Array(scrollBar(3));
+    for (let y = 10; y < 13; y++) {
+      for (let x = 0; x < 3; x++) {
+        const idx = (y * 16 + x) * 3;
+        scrollBlip[idx] = 0;
+        scrollBlip[idx + 1] = 255;
+        scrollBlip[idx + 2] = 0;
+      }
+    }
+    expect(findFlashes([scrollBar(2), scrollBlip, scrollBar(4), scrollBar(5)], { width: 16, height: 16, channels: 3 })).toHaveLength(1);
   });
 });
 
