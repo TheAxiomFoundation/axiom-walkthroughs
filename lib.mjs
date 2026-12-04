@@ -1240,39 +1240,30 @@ export function frameDiff(a, b) {
   return sum / a.length;
 }
 
-function tileDiffAt(a, ay, b, by, tx, xEnd, h, width, channels) {
+function rowDiff(a, ay, b, by, tx, xEnd, width, channels) {
   let sum = 0;
   let count = 0;
-  for (let row = 0; row < h; row++) {
-    const ya = ay + row;
-    const yb = by + row;
-    for (let x = tx; x < xEnd; x++) {
-      const ba = (ya * width + x) * channels;
-      const bb = (yb * width + x) * channels;
-      for (let c = 0; c < channels; c++) {
-        sum += Math.abs(a[ba + c] - b[bb + c]);
-        count++;
-      }
+  for (let x = tx; x < xEnd; x++) {
+    const ba = (ay * width + x) * channels;
+    const bb = (by * width + x) * channels;
+    for (let c = 0; c < channels; c++) {
+      sum += Math.abs(a[ba + c] - b[bb + c]);
+      count++;
     }
   }
   return count ? sum / count : 0;
 }
 
-function tileDiffHalfAt(a, ay, b, by, tx, xEnd, h, width, channels) {
+function rowDiffHalf(a, ay, b, by, tx, xEnd, width, channels) {
   let sum = 0;
   let count = 0;
-  for (let row = 0; row < h; row++) {
-    const ya = ay + row;
-    const yb0 = by + row;
-    const yb1 = yb0 + 1;
-    for (let x = tx; x < xEnd; x++) {
-      const ba = (ya * width + x) * channels;
-      const bb0 = (yb0 * width + x) * channels;
-      const bb1 = (yb1 * width + x) * channels;
-      for (let c = 0; c < channels; c++) {
-        sum += Math.abs(a[ba + c] - 0.5 * (b[bb0 + c] + b[bb1 + c]));
-        count++;
-      }
+  for (let x = tx; x < xEnd; x++) {
+    const ba = (ay * width + x) * channels;
+    const bb0 = (by * width + x) * channels;
+    const bb1 = ((by + 1) * width + x) * channels;
+    for (let c = 0; c < channels; c++) {
+      sum += Math.abs(a[ba + c] - 0.5 * (b[bb0 + c] + b[bb1 + c]));
+      count++;
     }
   }
   return count ? sum / count : 0;
@@ -1280,15 +1271,31 @@ function tileDiffHalfAt(a, ay, b, by, tx, xEnd, h, width, channels) {
 
 function matchesVerticalScroll(prev, mid, next, tx, ty, xEnd, yEnd, width, height, channels, maxDiff) {
   const th = yEnd - ty;
-  for (let dy = -16; dy <= 16; dy++) {
-    if (dy === 0) continue;
-    const sy = ty + dy;
-    if (sy < 0 || sy + th > height) continue;
-    if (tileDiffAt(mid, ty, prev, sy, tx, xEnd, th, width, channels) < maxDiff) return true;
-    if (tileDiffAt(mid, ty, next, sy, tx, xEnd, th, width, channels) < maxDiff) return true;
-    if (sy + th + 1 <= height) {
-      if (tileDiffHalfAt(mid, ty, prev, sy, tx, xEnd, th, width, channels) < maxDiff) return true;
-      if (tileDiffHalfAt(mid, ty, next, sy, tx, xEnd, th, width, channels) < maxDiff) return true;
+  // A tile straddling a sticky header + scrolling pane has some rows unchanged
+  // (dy = 0) and the rest shifted by one consistent scroll offset dy.
+  const staticDiffs = Array.from({ length: th }, (_, r) =>
+    Math.min(
+      rowDiff(mid, ty + r, prev, ty + r, tx, xEnd, width, channels),
+      rowDiff(mid, ty + r, next, ty + r, tx, xEnd, width, channels),
+    ),
+  );
+  for (const ref of [prev, next]) {
+    for (let dy = -16; dy <= 16; dy++) {
+      if (dy === 0) continue;
+      let sumInt = 0;
+      let sumHalf = 0;
+      for (let r = 0; r < th; r++) {
+        const sy = ty + r + dy;
+        let dInt = staticDiffs[r];
+        let dHalf = staticDiffs[r];
+        if (sy >= 0 && sy < height) {
+          dInt = Math.min(dInt, rowDiff(mid, ty + r, ref, sy, tx, xEnd, width, channels));
+          if (sy + 1 < height) dHalf = Math.min(dHalf, rowDiffHalf(mid, ty + r, ref, sy, tx, xEnd, width, channels));
+        }
+        sumInt += dInt;
+        sumHalf += dHalf;
+      }
+      if (sumInt / th < maxDiff || sumHalf / th < maxDiff) return true;
     }
   }
   return false;
