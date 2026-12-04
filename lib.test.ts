@@ -29,6 +29,7 @@ import {
   frameDiff,
   headlineMatches,
   isRegressionScenario,
+  isValidOrigin,
   matchFacts,
   matchSelectOption,
   normalizeName,
@@ -41,8 +42,10 @@ import {
   revealScroll,
   rootInputsApiUrl,
   ruleUrl,
+  sampleFrames,
   scrollMillis,
   sentFactProblems,
+  settledRootDefault,
   splitCaption,
   stillTimes,
   testsUrl,
@@ -95,9 +98,11 @@ describe("the app DOM the recorder drives", () => {
   it.skipIf(!HAVE_APP)("keeps the nested selector structures the recorder queries", () => {
     const resultExplanation = fs.readFileSync(path.join(APP, "src/components/axiom/graph-viewer/result-explanation.tsx"), "utf8");
     const overviewBlock = resultExplanation.match(/<section className="result-overview"[^>]*>([\s\S]*?)<\/section>/)?.[1] ?? "";
-    expect(overviewBlock).toMatch(/<tbody>[\s\S]*?<tr[^>]*><th scope="row"><span>\{label\(key\)\}<\/span>[\s\S]*?<td className="result-calculation-value">\{format\(displayValue\(key\)\)\}<\/td>/);
+    const overviewBody = overviewBlock.match(/<tbody>([\s\S]*?)<\/tbody>/)?.[1] ?? "";
+    expect(overviewBody).toMatch(/<tr[^>]*><th scope="row"><span>\{label\(key\)\}<\/span>[\s\S]*?<td className="result-calculation-value">\{format\(displayValue\(key\)\)\}<\/td>/);
     const reviewBlock = resultExplanation.match(/<details className="result-review-section result-input-review">([\s\S]*?)<\/details>/)?.[1] ?? "";
-    expect(reviewBlock).toMatch(/<section aria-label="Inputs to review">[\s\S]*?<div className="result-input" key=\{inputId\}><span>[\s\S]*?<\/span><strong>\{format\(displayValue\(inputId\)\)\}<\/strong>[\s\S]*?<\/section>/);
+    const reviewSection = reviewBlock.match(/<section aria-label="Inputs to review">([\s\S]*?)<\/section>/)?.[1] ?? "";
+    expect(reviewSection).toMatch(/<div className="result-input" key=\{inputId\}><span>[\s\S]*?<\/span><strong>\{format\(displayValue\(inputId\)\)\}<\/strong>/);
     expect(resultExplanation).toMatch(/<h3 className="result-summary"><span>\{label\}<\/span><strong>\{format\(displayValue\(id\)\)\}<\/strong><\/h3>/);
 
     const ruleWorkspace = fs.readFileSync(path.join(APP, "src/components/axiom/graph-viewer/rule-workspace.tsx"), "utf8");
@@ -402,8 +407,24 @@ describe("compose graphs", () => {
       { value: "", label: "default — Tier A" },
       { value: "2", label: "1" },
     ];
-    expect(matchSelectOption(foldedDefault, 1, "tier", 1)).toEqual({ value: "", label: "default — Tier A" });
+    expect(settledRootDefault({ dtype: "integer", default: "1" })).toBe(1);
+    expect(settledRootDefault({ dtype: "decimal", default: "2.5" })).toBe(2.5);
+    expect(settledRootDefault({ dtype: "bool", default: 1 })).toBe(true);
+    expect(matchSelectOption(foldedDefault, 1, "tier", settledRootDefault({ dtype: "integer", default: "1" }))).toEqual({ value: "", label: "default — Tier A" });
     expect(matchSelectOption(foldedDefault, "1", "tier", 1)).toEqual({ value: "2", label: "1" });
+    // Even if catalog defaults were unavailable, numeric 1 must NEVER fall back to selecting code 2 labelled "1".
+    expect(() => matchSelectOption(foldedDefault, 1, "tier")).toThrow(/no option 1/);
+  });
+
+  it("validate --base origins without allowing path traversal or trailing queries", () => {
+    expect(isValidOrigin("https://axiom.org")).toBe(true);
+    expect(isValidOrigin("https://axiom.org/")).toBe(true);
+    expect(isValidOrigin("http://localhost:80")).toBe(true);
+    expect(isValidOrigin("http://[::1]:3000")).toBe(true);
+    expect(isValidOrigin("http://localhost/path/..")).toBe(false);
+    expect(isValidOrigin("http://localhost?")).toBe(false);
+    expect(isValidOrigin("http://localhost#")).toBe(false);
+    expect(isValidOrigin("http://user@localhost")).toBe(false);
   });
 });
 
@@ -522,6 +543,19 @@ describe("results", () => {
         },
       );
       expect(transitiveMissing.problems).toEqual([expect.stringContaining("neither the result table nor Inputs to review shows it")]);
+
+      // Transitive fact with a coincidental same-normalized-label overview row ("Rateband" vs rate_band)
+      // MUST NOT bypass Inputs to review or parent row checks.
+      const transitiveCollision = resultRowProblems(
+        { rate_band: controlAnswer("2") },
+        [...rows, { label: "Rateband", value: "2" }],
+        {
+          reviewInputs: [],
+          directInputs: new Set(["debt_collector_action_concerns_consumer"]),
+          ancestorByInput: new Map([["rate_band", new Set(["missing_parent"])]]),
+        },
+      );
+      expect(transitiveCollision.problems).toEqual([expect.stringContaining("neither the result table nor Inputs to review shows it")]);
     });
   });
 
@@ -606,9 +640,16 @@ describe("results", () => {
     const failedOverflow = { sentAt: 12, status: 500, variables: ["b"], outputs: null };
     expect(pickRunResult([primary, failedOverflow], "x")).toEqual({ primary, overflow: null, outputs: { x: true, a: 1 } });
 
-    // Root filtering rejects responses from a different file.
+    // Root filtering rejects responses from a different file, while preserving a
+    // wrong-root trailing overflow on `overflow` so contract checks catch it.
     const wrongRoot = { sentAt: 10, status: 200, root: "us:other/file", variables: ["x"], outputs: { x: true } };
     expect(pickRunResult([wrongRoot], "x", "us:expected/file")).toBeNull();
+    const rightPrimary = { sentAt: 10, status: 200, root: "us:expected/file", variables: ["x", "a"], outputs: { x: true, a: 1 } };
+    const wrongRootOverflow = { sentAt: 11, status: 200, root: "us:other/file", variables: ["b"], outputs: { b: 2 } };
+    const withWrongOverflow = pickRunResult([rightPrimary, wrongRootOverflow], "x", "us:expected/file");
+    expect(withWrongOverflow?.primary).toBe(rightPrimary);
+    expect(withWrongOverflow?.overflow).toBe(wrongRootOverflow);
+    expect(withWrongOverflow?.outputs).toEqual({ x: true, a: 1 });
 
     // Traced success followed only by single-root coverage verification keeps traced response.
     const traced = { sentAt: 20, status: 200, variables: ["x", "y"], outputs: { x: false, y: 1 } };
@@ -845,10 +886,40 @@ describe("video", () => {
         {
           from: 0.2,
           to: 10,
+          fps: 25,
           checkpoints: [{ label: "steps[3]", afterT: 5, beforeHash: "aaa" }],
         },
       ),
     ).toEqual([]);
+    // A result frame at 0.995 s in a 1.0 s take is dropped by 25 fps resampling (last sample is 0.96 s) and MUST fail.
+    expect(
+      sampleFrames(
+        [
+          { file: "spinner.jpg", t: 0, sha256: "spin" },
+          { file: "result.jpg", t: 0.995, sha256: "res" },
+        ],
+        0,
+        1.0,
+        25,
+      ).every((f) => f.file === "spinner.jpg"),
+    ).toBe(true);
+    expect(
+      captureProblems(
+        [
+          { file: "spinner.jpg", t: 0, sha256: "spin" },
+          { file: "result.jpg", t: 0.995, sha256: "res" },
+        ],
+        {
+          from: 0,
+          to: 1.0,
+          fps: 25,
+          checkpoints: [{ label: "steps[1]", afterT: 0.5, beforeHash: "spin" }],
+        },
+      ),
+    ).toEqual([
+      expect.stringContaining("never changed"),
+      expect.stringContaining("no encoded frame"),
+    ]);
   });
 
   const grey = (level: number) => new Uint8Array(16).fill(level);

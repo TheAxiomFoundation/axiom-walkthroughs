@@ -122,6 +122,9 @@ const MONTH = /^(19|20|21)\d{2}-(0[1-9]|1[0-2])$/;
 
 export function isValidOrigin(value) {
   if (typeof value !== "string") return false;
+  // Reject raw inputs containing query, fragment, userinfo, or non-root path
+  // segments that URL normalization would collapse (e.g. http://localhost/a/.. or http://localhost?).
+  if (!/^https?:\/\/[^/?#@]+\/?$/i.test(value)) return false;
   let parsed;
   try {
     parsed = new URL(value);
@@ -542,14 +545,23 @@ export function caseFacts(resolved, feeding, { skipFalse = false, mustReset = ne
   return { facts, dropped };
 }
 
+/** Coerces a root-inputs catalog slot default the same way viewer-app.tsx does. */
+export function settledRootDefault(slot) {
+  if (!slot || typeof slot !== "object") return undefined;
+  if (slot.dtype === "bool") return Boolean(slot.default);
+  if (slot.dtype === "integer" || slot.dtype === "decimal") return Number(slot.default) || 0;
+  return slot.default;
+}
+
 /**
  * Picks the <select> option matching a scenario value:
  * - strings (option labels in YAML) match option.label (or "default — <label>"
  *   on the value="" default option) BEFORE falling back to option.value, so a
  *   quoted label like "1" never silently picks a different option whose value
  *   is "1".
- * - booleans and numbers match option.value (or the default option labelling
- *   that value) first, then option.label.
+ * - booleans and numbers match ONLY by option.value or the folded default
+ *   option (never falling back to another option's label, so numeric 1 cannot
+ *   silently select code 2 labelled "1" when catalog defaults are unavailable).
  * Throws if zero or more than one option matches at the winning tier.
  */
 export function matchSelectOption(options, value, name = "field", defaultValue = undefined) {
@@ -562,12 +574,7 @@ export function matchSelectOption(options, value, name = "field", defaultValue =
   };
   const byLabel = options.filter((o) => o.label === target || (o.value === "" && (o.label === target || o.label === defaultLabel)));
   const byValue = options.filter((o) => o.value === target || isDefaultMatch(o));
-  // For numeric/boolean values, never fall back to matching another option's
-  // label when a folded numeric/boolean default exists (e.g. default code 1
-  // labelled "Tier A" vs code 2 labelled "1").
-  const tiers = typeof value === "string"
-    ? [byLabel, byValue]
-    : (defaultValue !== undefined ? [byValue] : [byValue, byLabel]);
+  const tiers = typeof value === "string" ? [byLabel, byValue] : [byValue];
   for (const matches of tiers) {
     if (matches.length === 1) return matches[0];
     if (matches.length > 1) {
@@ -618,34 +625,35 @@ const isRootOnlyVariables = (variables, ruleName) =>
  * Returns { primary, overflow, outputs } or null if no adopted response exists.
  */
 export function pickRunResult(exchanges, ruleName, expectedRoot = null) {
-  const ordered = exchanges
-    .filter((item) => expectedRoot === null || item.root === expectedRoot)
+  const allOrdered = exchanges
     .map((item, idx) => ({ item, idx }))
     .sort((a, b) => ((a.item.sentAt ?? a.item.at ?? a.idx) - (b.item.sentAt ?? b.item.at ?? b.idx)) || (a.idx - b.idx))
     .map(({ item }) => item);
 
-  const hasRoot = (item) => item.status === 200 && isObject(item.outputs) && Object.hasOwn(item.outputs, ruleName);
+  const matchesRoot = (item) => expectedRoot === null || item.root === expectedRoot;
+  const hasRoot = (item) => matchesRoot(item) && item.status === 200 && isObject(item.outputs) && Object.hasOwn(item.outputs, ruleName);
 
-  // Separate an optional trailing overflow request (whether 200 or failed): in
-  // viewer-app.tsx, overflow is always the final request after primary
-  // resolution, has non-empty variables disjoint from all prior requests, and
-  // does not ask for ruleName.
-  let prefix = ordered;
+  // Separate an optional trailing overflow request BEFORE filtering by root so
+  // a wrong-root overflow is preserved on `overflow` for contract checks
+  // instead of silently vanishing.
+  let prefixAll = allOrdered;
   let overflowCandidate = null;
-  if (ordered.length >= 2) {
-    const tail = ordered[ordered.length - 1];
-    const prior = ordered.slice(0, -1);
+  if (allOrdered.length >= 2) {
+    const tail = allOrdered[allOrdered.length - 1];
+    const prior = allOrdered.slice(0, -1);
     const tailVars = Array.isArray(tail.variables) ? tail.variables : null;
     if (tailVars && tailVars.length > 0 && !tailVars.includes(ruleName)) {
-      const priorVars = new Set(prior.flatMap((e) => (Array.isArray(e.variables) ? e.variables : [])));
+      const priorVars = new Set(prior.filter(matchesRoot).flatMap((e) => (Array.isArray(e.variables) ? e.variables : [])));
       const disjointFromPrior = tailVars.every((v) => !priorVars.has(v));
       const priorHasPrimary = prior.some(hasRoot);
       if (disjointFromPrior && priorHasPrimary) {
-        prefix = prior;
+        prefixAll = prior;
         overflowCandidate = tail;
       }
     }
   }
+
+  const prefix = prefixAll.filter(matchesRoot);
 
   let lastFail = -1;
   for (let i = 0; i < prefix.length; i++) if (prefix[i].status !== 200) lastFail = i;
@@ -683,8 +691,10 @@ export function pickRunResult(exchanges, ruleName, expectedRoot = null) {
   const overflow = overflowCandidate && overflowCandidate.status === 200 && isObject(overflowCandidate.outputs)
     ? overflowCandidate
     : null;
-  // Matches run-request.ts mergeRunBatches: primary outputs take precedence on overlap.
-  const outputs = overflow ? { ...overflow.outputs, ...primary.outputs } : { ...primary.outputs };
+  // Matches run-request.ts mergeRunBatches: primary outputs take precedence on
+  // overlap; a wrong-root overflow is returned on `overflow` for contract
+  // validation without merging its outputs into the adopted rule outputs.
+  const outputs = overflow && matchesRoot(overflow) ? { ...overflow.outputs, ...primary.outputs } : { ...primary.outputs };
   return { primary, overflow, outputs };
 }
 
@@ -782,26 +792,17 @@ export function resultRowProblems(answers, rows, { reviewInputs = null, directIn
     if (!out.show.includes(label)) out.show.push(label);
   };
   for (const [name, answer] of Object.entries(answers)) {
-    const matches = byName.get(normalizeName(name)) ?? [];
-    if (matches.length > 1) {
-      out.problems.push(`${name}: ${matches.length} result rows carry this label, so the take can't tell which one shows it`);
-      continue;
-    }
-    const row = matches[0];
-    if (answer.isDefault) {
-      if (!row) out.missing.push(name);
-      else if (row.value === formatValue(undefined)) out.notReported.push(name);
-      continue;
-    }
-    if (row) {
-      addShow(row.label);
-      if (!tableShows(row.value, answer.value)) {
-        out.problems.push(`${name}: the result table shows ${JSON.stringify(row.value)}, not ${JSON.stringify(formatValue(answer.value))}`);
-      }
-      continue;
-    }
     const isTransitive = directInputs instanceof Set && !directInputs.has(name);
-    if (isTransitive && reviewByName) {
+    if (isTransitive) {
+      if (answer.isDefault) {
+        out.missing.push(name);
+        continue;
+      }
+      if (!reviewByName) {
+        out.missing.push(name);
+        out.problems.push(`${name}: the run sent ${JSON.stringify(answer.value)}, but Inputs to review was not read for this transitive fact`);
+        continue;
+      }
       const revMatches = reviewByName.get(normalizeName(name)) ?? [];
       if (revMatches.length > 1) {
         out.problems.push(`${name}: ${revMatches.length} Inputs to review entries carry this label`);
@@ -828,6 +829,24 @@ export function resultRowProblems(answers, rows, { reviewInputs = null, directIn
         if (matchedAncestor === 0) {
           out.problems.push(`${name}: transitive sent fact has no unique parent row in Calculation overview`);
         }
+      }
+      continue;
+    }
+    const matches = byName.get(normalizeName(name)) ?? [];
+    if (matches.length > 1) {
+      out.problems.push(`${name}: ${matches.length} result rows carry this label, so the take can't tell which one shows it`);
+      continue;
+    }
+    const row = matches[0];
+    if (answer.isDefault) {
+      if (!row) out.missing.push(name);
+      else if (row.value === formatValue(undefined)) out.notReported.push(name);
+      continue;
+    }
+    if (row) {
+      addShow(row.label);
+      if (!tableShows(row.value, answer.value)) {
+        out.problems.push(`${name}: the result table shows ${JSON.stringify(row.value)}, not ${JSON.stringify(formatValue(answer.value))}`);
       }
       continue;
     }
@@ -1221,6 +1240,28 @@ export function stillTimes(timeline, duration, { fps = null } = {}) {
 }
 
 /**
+ * Samples screencast frames at exact output frame timestamps `from + k / fps`
+ * for `k = 0 .. Math.max(1, Math.round((to - from) * fps)) - 1`, matching the
+ * exact frames concatList feeds into ffmpeg.
+ */
+export function sampleFrames(frames, from, to, fps) {
+  if (!(to > from)) throw new Error(`the video would end (${to}) before it starts (${from})`);
+  let first = 0;
+  for (let i = 0; i < frames.length; i++) if (frames[i].t <= from) first = i;
+  const kept = frames.slice(first).filter((frame, i) => i === 0 || frame.t < to);
+  if (!kept.length) throw new Error("the screencast sent no frames");
+  const totalFrames = Math.max(1, Math.round((to - from) * fps));
+  const sampled = [];
+  let cursor = 0;
+  for (let k = 0; k < totalFrames; k++) {
+    const t = from + k / fps;
+    while (cursor + 1 < kept.length && kept[cursor + 1].t <= t + 1e-9) cursor++;
+    sampled.push(kept[cursor]);
+  }
+  return sampled;
+}
+
+/**
  * An ffconcat list that plays the screencast's frames on the video's clock.
  * Frames are { file, t }, t in seconds on the take's clock, in order; Chrome
  * sends one only when the page changes, so each holds until the next.
@@ -1230,22 +1271,18 @@ export function stillTimes(timeline, duration, { fps = null } = {}) {
  */
 export function concatList(frames, from, to, fps = null) {
   if (!(to > from)) throw new Error(`the video would end (${to}) before it starts (${from})`);
+  const quote = (file) => `'${file.replace(/'/g, "'\\''")}'`;
+  const lines = ["ffconcat version 1.0"];
+  if (fps !== null) {
+    for (const frame of sampleFrames(frames, from, to, fps)) {
+      lines.push(`file ${quote(frame.file)}`);
+    }
+    return `${lines.join("\n")}\n`;
+  }
   let first = 0;
   for (let i = 0; i < frames.length; i++) if (frames[i].t <= from) first = i;
   const kept = frames.slice(first).filter((frame, i) => i === 0 || frame.t < to);
   if (!kept.length) throw new Error("the screencast sent no frames");
-  const quote = (file) => `'${file.replace(/'/g, "'\\''")}'`;
-  const lines = ["ffconcat version 1.0"];
-  if (fps !== null) {
-    const totalFrames = Math.max(1, Math.round((to - from) * fps));
-    let cursor = 0;
-    for (let k = 0; k < totalFrames; k++) {
-      const t = from + k / fps;
-      while (cursor + 1 < kept.length && kept[cursor + 1].t <= t + 1e-9) cursor++;
-      lines.push(`file ${quote(kept[cursor].file)}`);
-    }
-    return `${lines.join("\n")}\n`;
-  }
   kept.forEach((frame, i) => {
     const start = i === 0 ? from : frame.t;
     const end = i + 1 < kept.length ? kept[i + 1].t : to;
@@ -1260,13 +1297,15 @@ export function concatList(frames, from, to, fps = null) {
 /**
  * Checks that Chrome's screencast kept delivering fresh frames across the
  * recorded window and after each visual checkpoint (such as a run rendering
- * its result). Catches stalled screencasts that would otherwise hold a single
- * pre-run JPEG under every caption.
+ * its result). When `fps` is supplied, validates against the resampled output
+ * frames that concatList actually encodes, so a late frame dropped by CFR
+ * resampling cannot pass.
  */
-export function captureProblems(frames, { from, to, checkpoints = [] } = {}) {
+export function captureProblems(frames, { from, to, fps = null, checkpoints = [] } = {}) {
   const problems = [];
   if (!frames.length) return ["the screencast captured no frames"];
-  const inWindow = frames.filter((f) => f.t >= from && f.t <= to);
+  const encoded = fps !== null && to > from ? sampleFrames(frames, from, to, fps) : null;
+  const inWindow = encoded ?? frames.filter((f) => f.t >= from && f.t <= to);
   if (checkpoints.length > 0) {
     if (frames.length < 2) {
       problems.push(`the screencast captured only ${frames.length} frame across the take`);
@@ -1275,10 +1314,11 @@ export function captureProblems(frames, { from, to, checkpoints = [] } = {}) {
     if (inWindow.length > 0 && hashes.size === 1) {
       problems.push("the screencast frames never changed after recording started");
     }
+    const pool = encoded ?? frames;
     for (const cp of checkpoints) {
-      const after = frames.filter((f) => f.t >= cp.afterT && f.t <= to);
+      const after = pool.filter((f) => f.t >= cp.afterT && f.t <= to);
       if (!after.length) {
-        problems.push(`the screencast stalled before ${cp.label} (no frame in [${cp.afterT.toFixed(2)}, ${to.toFixed(2)}])`);
+        problems.push(`the screencast stalled before ${cp.label} (no ${encoded ? "encoded " : ""}frame in [${cp.afterT.toFixed(2)}, ${to.toFixed(2)}])`);
       } else if (cp.beforeHash && after.every((f) => f.sha256 && f.sha256 === cp.beforeHash)) {
         problems.push(`the screencast never updated visually after ${cp.label}`);
       }
