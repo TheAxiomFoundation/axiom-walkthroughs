@@ -1097,16 +1097,13 @@ async function runStep(step) {
   const showState = await showResultFacts(step.index, record, calc, rule);
   record.ok = log.failures.length === failuresBefore;
   log.runs.push(record);
-  // Capture checkpoint AFTER the result panel has settled, triggering a
-  // harmless compositor frame so Chrome's screencast emits a post-result JPEG.
-  const preResultHash = capture?.frames.at(-1)?.sha256 ?? null;
-  const settledT = now();
+  // Capture checkpoint anchored at calc.at (when the adopted calculate
+  // response arrived, strictly after the spinner and before Chrome can paint
+  // the result sheet), so a screencast frozen on the form or spinner fails
+  // while a static post-result hold on the final step passes.
+  const preResultHash = capture?.frames.filter((f) => f.t < (calc.at - t0) / 1000).at(-1)?.sha256 ?? null;
   await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))).catch(() => {});
-  // If no frame arrived right after settledT (because the result painted just
-  // before settledT), accept frames from the moment the headline settled.
-  captureCheckpoints.push({ label: `steps[${step.index}] (${rule.key})`, afterT: (settledAt - t0) / 1000, beforeHash: null });
-  void preResultHash;
-  void settledT;
+  captureCheckpoints.push({ label: `steps[${step.index}] (${rule.key})`, afterT: (calc.at - t0) / 1000, beforeHash: preResultHash });
   event(`run ${rule.rule}: api=${JSON.stringify(finalAdopted.outputs?.[rule.rule])} headline="${headline?.label} ${headline?.value}"`);
   return { stepIndex: step.index, show: showState.show, answers: showState.answers, rule: showState.rule, ruleName: rule.rule, expected, record };
 }
