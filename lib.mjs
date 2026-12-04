@@ -47,17 +47,18 @@ export const DEFAULTS = Object.freeze({
   // on camera means the warm-up missed it.
   maxCalculateSeconds: 6,
   // POST /api/axiom/runtime/calculate allows 20 requests a minute per IP.
-  // A run sends one to three, so a run starts only with room for four.
+  // Worst-case recovery sends 1 initial + up to 9 probes + 1 combined retry +
+  // 1 root/outputs-only fallback + 1 overflow batch = 13 requests.
   rateMax: 20,
   rateWindowSeconds: 60,
-  rateReserve: 4,
+  rateReserve: 13,
 });
 
 // The DOM the recorder drives. Each anchor's file is a path in the axiom.org
 // repository. lib.test.ts checks that each anchor still appears in the
 // component it comes from, against a checkout of axiom.org's master (CI runs it
-// nightly), so an app change that would break a recording fails here within a
-// day.
+// on PRs, pushes to main, and a daily schedule), so an app change that would
+// break a recording shows up there.
 export const SELECTORS = Object.freeze({
   workspaceViews: 'nav[aria-label="Workspace views"]',
   opening: ".workspace-opening",
@@ -71,6 +72,9 @@ export const SELECTORS = Object.freeze({
   resultRows: "section.result-overview tbody tr",
   resultRowLabel: 'th[scope="row"] > span',
   resultRowValue: "td.result-calculation-value",
+  resultInputsReview: 'details.result-input-review section[aria-label="Inputs to review"] .result-input',
+  resultInputLabel: "span",
+  resultInputValue: "strong",
 });
 
 export const SOURCE_ANCHORS = Object.freeze([
@@ -91,6 +95,8 @@ export const SOURCE_ANCHORS = Object.freeze([
   { file: "src/components/axiom/graph-viewer/result-explanation.tsx", text: '<th scope="row"><span>{label(key)}</span>', why: "result table row label" },
   { file: "src/components/axiom/graph-viewer/result-explanation.tsx", text: '<td className="result-calculation-value">{format(displayValue(key))}</td>', why: "result table row value" },
   { file: "src/components/axiom/graph-viewer/result-explanation.tsx", text: 'if (value === undefined || value === null) return "Not reported";', why: "result table value for an unanswered input" },
+  { file: "src/components/axiom/graph-viewer/result-explanation.tsx", text: '<details className="result-review-section result-input-review">', why: "Inputs to review disclosure" },
+  { file: "src/components/axiom/graph-viewer/result-explanation.tsx", text: '<div className="result-input" key={inputId}><span>', why: "Inputs to review entry" },
   { file: "src/components/axiom/graph-viewer/household-composer.tsx", text: "<label key={`${item.id}:${field.name}`}><span>", why: "fact label" },
 ]);
 
@@ -107,7 +113,24 @@ export class ScenarioError extends Error {
 
 const isObject = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
 const isNumber = (value) => typeof value === "number" && Number.isFinite(value);
-const MONTH = /^\d{4}-(0[1-9]|1[0-2])$/;
+const isPositiveInt = (value) => Number.isInteger(value) && value >= 1;
+const isNonNegInt = (value) => Number.isInteger(value) && value >= 0;
+// Matches axiom.org's RUN_PERIOD_RE (src/lib/axiom/runtime/run-period.ts).
+const MONTH = /^(19|20|21)\d{2}-(0[1-9]|1[0-2])$/;
+
+function isValidOrigin(value) {
+  if (typeof value !== "string") return false;
+  let parsed;
+  try {
+    parsed = new URL(value);
+  } catch {
+    return false;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return false;
+  if (!parsed.hostname) return false;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
+  return parsed.pathname === "/" && parsed.origin === value.replace(/\/$/, "");
+}
 
 /** Lower-case letters and digits only: a form label and the input or rule name
  *  it humanizes compare equal ("Applicable Statute Of Limitations Has Expired"
@@ -142,6 +165,10 @@ export function composeApiUrl(base, file, rule) {
   return `${base.replace(/\/$/, "")}/api/axiom/graph/compose?focus=${encodeURIComponent(`${file}#${rule}`)}&v=2`;
 }
 
+export function rootInputsApiUrl(base, file) {
+  return `${base.replace(/\/$/, "")}/api/axiom/runtime/root-inputs?root=${encodeURIComponent(file)}`;
+}
+
 /**
  * Checks a parsed scenario file and returns it in one shape: defaults filled,
  * each step reduced to { kind, arg, caption, captionWhen, lead, hold, rule }.
@@ -153,27 +180,58 @@ export function normalizeScenario(raw) {
   const name = raw.name;
   if (typeof name !== "string" || !/^[a-z0-9][a-z0-9._-]*$/.test(name)) problems.push("name: give a lower-case file-safe name (letters, digits, . _ -)");
   const base = raw.base ?? DEFAULTS.base;
-  if (typeof base !== "string" || !/^https?:\/\//.test(base)) problems.push("base: give an http(s) origin");
+  if (!isValidOrigin(base)) problems.push("base: give an http(s) origin (for example https://axiom.org)");
 
   const video = { ...DEFAULTS };
   if (raw.video !== undefined) {
     if (!isObject(raw.video)) problems.push("video: give a mapping");
     else {
-      const keys = { width: "width", height: "height", band: "band", font_size: "fontSize", line_gap: "lineGap", max_line: "maxLine", single_line_max: "singleLineMax", settle: "settle", fps: "fps", rule_height: "ruleHeight", side_margin: "sideMargin" };
-      const colors = { band_color: "bandColor", text_color: "textColor", rule_color: "ruleColor" };
+      const keys = Object.assign(Object.create(null), {
+        width: "width", height: "height", band: "band", font_size: "fontSize",
+        line_gap: "lineGap", max_line: "maxLine", single_line_max: "singleLineMax",
+        settle: "settle", fps: "fps", rule_height: "ruleHeight", side_margin: "sideMargin",
+      });
+      const colors = Object.assign(Object.create(null), {
+        band_color: "bandColor", text_color: "textColor", rule_color: "ruleColor",
+      });
       for (const [key, value] of Object.entries(raw.video)) {
-        if (key in colors) {
+        if (Object.hasOwn(colors, key)) {
           if (typeof value !== "string" || !/^#[0-9a-fA-F]{6}$/.test(value)) problems.push(`video.${key}: give a colour as "#rrggbb"`);
           else video[colors[key]] = value;
-        } else if (!(key in keys)) problems.push(`video.${key}: unknown option (known: ${[...Object.keys(keys), ...Object.keys(colors)].join(", ")})`);
-        else if (!isNumber(value) || value < 0) problems.push(`video.${key}: give a non-negative number`);
-        else video[keys[key]] = value;
+        } else if (!Object.hasOwn(keys, key)) {
+          problems.push(`video.${key}: unknown option (known: ${[...Object.keys(keys), ...Object.keys(colors)].join(", ")})`);
+        } else if (!isNumber(value) || value < 0) {
+          problems.push(`video.${key}: give a non-negative number`);
+        } else {
+          video[keys[key]] = value;
+        }
+      }
+      if (!isPositiveInt(video.width) || video.width < 2 || video.width % 2 !== 0) problems.push("video.width: give an even positive integer number of pixels");
+      if (!isPositiveInt(video.height) || video.height < 2) problems.push("video.height: give a positive integer number of pixels (at least 2)");
+      if (!isPositiveInt(video.band) || video.band < 2) problems.push("video.band: give a positive integer number of pixels (at least 2)");
+      if (Number.isInteger(video.height) && Number.isInteger(video.band) && (video.height + video.band) % 2 !== 0) {
+        problems.push("video.height + video.band: total video height must be an even number of pixels");
+      }
+      if (!isPositiveInt(video.fontSize)) problems.push("video.font_size: give a positive whole number of pixels");
+      if (!isNonNegInt(video.lineGap)) problems.push("video.line_gap: give a whole number of pixels");
+      if (!isPositiveInt(video.maxLine)) problems.push("video.max_line: give a positive whole number of characters");
+      if (!isPositiveInt(video.singleLineMax)) problems.push("video.single_line_max: give a positive whole number of characters");
+      if (isPositiveInt(video.maxLine) && isPositiveInt(video.singleLineMax) && video.singleLineMax > video.maxLine) {
+        problems.push("video.single_line_max: must not exceed video.max_line");
+      }
+      if (!isNonNegInt(video.sideMargin)) problems.push("video.side_margin: give a whole number of pixels");
+      if (isPositiveInt(video.width) && isNonNegInt(video.sideMargin) && 2 * video.sideMargin >= video.width) {
+        problems.push("video.side_margin: leaves no horizontal room inside video.width");
       }
       if (!(Number.isInteger(video.fps) && video.fps >= 1 && video.fps <= 60)) problems.push("video.fps: give a whole number from 1 to 60");
-      if (!Number.isInteger(video.ruleHeight)) problems.push("video.rule_height: give a whole number of pixels");
+      if (!isNonNegInt(video.ruleHeight)) problems.push("video.rule_height: give a whole number of pixels");
     }
   }
-  if (2 * video.fontSize + video.lineGap > video.band - video.ruleHeight) problems.push(`video.band: ${video.band} px is too short for two caption lines (2 x ${video.fontSize} + ${video.lineGap}) under a ${video.ruleHeight} px rule`);
+  if (isPositiveInt(video.fontSize) && isNonNegInt(video.lineGap) && isPositiveInt(video.band) && isNonNegInt(video.ruleHeight)) {
+    if (2 * video.fontSize + video.lineGap > video.band - video.ruleHeight) {
+      problems.push(`video.band: ${video.band} px is too short for two caption lines (2 x ${video.fontSize} + ${video.lineGap}) under a ${video.ruleHeight} px rule`);
+    }
+  }
 
   const rules = {};
   if (!isObject(raw.rules) || Object.keys(raw.rules).length === 0) problems.push("rules: name at least one rule to open");
@@ -185,7 +243,7 @@ export function normalizeScenario(raw) {
       for (const extra of Object.keys(rest)) problems.push(`${where}.${extra}: unknown option`);
       if (typeof file !== "string" || !/^[a-z]{2}(-[a-z]{2})?:[^#\s]+$/.test(file)) problems.push(`${where}.file: give a file legal id such as us:regulations/12-cfr/1006/26`);
       if (typeof rule !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(rule)) problems.push(`${where}.rule: give the rule's name`);
-      if (period !== undefined && (typeof period !== "string" || !MONTH.test(period))) problems.push(`${where}.period: give a month as "YYYY-MM" (quoted)`);
+      if (period !== undefined && (typeof period !== "string" || !MONTH.test(period))) problems.push(`${where}.period: give a month as "YYYY-MM" in 1900–2199 (quoted)`);
       let testsSource = null;
       if (tests !== undefined) {
         if (!isObject(tests)) problems.push(`${where}.tests: give repo, ref and path, or path alone for a local file`);
@@ -209,8 +267,10 @@ export function normalizeScenario(raw) {
     if (!/^[A-Za-z0-9_-]+$/.test(id)) problems.push(`captions.${id}: ids use letters, digits, - and _`);
     if (typeof text !== "string" || !text.trim()) { problems.push(`captions.${id}: give the caption text`); continue; }
     if (text !== text.trim() || /\s{2,}|\n/.test(text)) problems.push(`captions.${id}: no leading, trailing, doubled or line-break whitespace`);
-    const lines = splitCaption(text, video);
-    if (lines.some((line) => line.length > video.maxLine)) problems.push(`captions.${id}: does not fit two lines of ${video.maxLine} characters (${lines.map((l) => l.length).join(" + ")})`);
+    if (isPositiveInt(video.maxLine) && isPositiveInt(video.singleLineMax)) {
+      const lines = splitCaption(text, video);
+      if (lines.some((line) => line.length > video.maxLine)) problems.push(`captions.${id}: does not fit two lines of ${video.maxLine} characters (${lines.map((l) => l.length).join(" + ")})`);
+    }
     captions[id] = text;
   }
 
@@ -229,7 +289,7 @@ export function normalizeScenario(raw) {
     const arg = step[kind];
     const captionId = kind === "caption" ? arg : step.caption;
     if (captionId !== undefined) {
-      if (typeof captionId !== "string" || !(captionId in captions)) problems.push(`${where}.caption: "${captionId}" is not in captions`);
+      if (typeof captionId !== "string" || !Object.hasOwn(captions, captionId)) problems.push(`${where}.caption: "${captionId}" is not in captions`);
       else used.add(captionId);
     }
     for (const option of ["hold", "lead"]) {
@@ -248,7 +308,7 @@ export function normalizeScenario(raw) {
     }
     switch (kind) {
       case "open":
-        if (typeof arg !== "string" || !(arg in rules)) problems.push(`${where}.open: "${arg}" is not in rules`);
+        if (typeof arg !== "string" || !Object.hasOwn(rules, arg)) problems.push(`${where}.open: "${arg}" is not in rules`);
         else { rule = arg; out.rule = arg; }
         if (out.caption && step.hold === undefined) out.hold = video.openHold;
         break;
@@ -265,7 +325,7 @@ export function normalizeScenario(raw) {
         if (arg !== true) problems.push(`${where}.edit_inputs: write edit_inputs: true`);
         break;
       case "month":
-        if (typeof arg !== "string" || !MONTH.test(arg)) problems.push(`${where}.month: give a month as "YYYY-MM" (quoted)`);
+        if (typeof arg !== "string" || !MONTH.test(arg)) problems.push(`${where}.month: give a month as "YYYY-MM" in 1900–2199 (quoted)`);
         break;
       case "set":
         if (!isObject(arg) || Object.keys(arg).length === 0) problems.push(`${where}.set: map each fact (its form label or input name) to a value`);
@@ -288,10 +348,10 @@ export function normalizeScenario(raw) {
             for (const [output, value] of Object.entries(expect)) {
               if (!(typeof value === "boolean" || isNumber(value) || typeof value === "string")) problems.push(`${where}.run.expect.${output}: give true, false, a number or a string`);
             }
-            if (rule !== null && rules[rule] && !(rules[rule].rule in expect)) problems.push(`${where}.run.expect: name the open rule (${rules[rule].rule}); the result panel headlines it`);
+            if (rule !== null && rules[rule] && !Object.hasOwn(expect, rules[rule].rule)) problems.push(`${where}.run.expect: name the open rule (${rules[rule].rule}); the result panel headlines it`);
           }
         }
-        if (caseName !== undefined && (typeof caseName !== "string" || (rule !== null && !rules[rule]?.tests))) problems.push(`${where}.run.case: needs a case name and a tests source on the open rule`);
+        if (caseName !== undefined && (typeof caseName !== "string" || !caseName || (rule !== null && !rules[rule]?.tests))) problems.push(`${where}.run.case: needs a case name and a tests source on the open rule`);
         if (outputs !== undefined && (!Array.isArray(outputs) || outputs.some((o) => typeof o !== "string"))) problems.push(`${where}.run.outputs: give a list of output names`);
         if (out.caption && step.hold === undefined) out.hold = video.runHold;
         break;
@@ -308,6 +368,11 @@ export function normalizeScenario(raw) {
   return { name, title: typeof raw.title === "string" ? raw.title : name, regression: raw.regression === true, base, video, rules, captions, steps };
 }
 
+/** Whether a parsed YAML scenario object is marked as a regression scenario. */
+export function isRegressionScenario(raw) {
+  return isObject(raw) && raw.regression === true;
+}
+
 /** Bare names from a companion-test key: "<file>#input.<name>" or "<file>#<name>". */
 function bareName(key) {
   const hash = String(key).lastIndexOf("#");
@@ -319,6 +384,10 @@ function expectedValue(value) {
   if (value === "holds") return true;
   if (value === "not_holds") return false;
   return value;
+}
+
+function isValidExpectedScalar(value) {
+  return typeof value === "boolean" || isNumber(value) || (typeof value === "string" && value.length > 0);
 }
 
 /**
@@ -340,6 +409,23 @@ export function resolveCase(doc, caseName) {
   return { name: caseName, period, inputs, outputs };
 }
 
+/** Extracts required expected outputs from a resolved companion-test case,
+ *  rejecting missing, null or non-scalar values. */
+export function expectedCaseOutputs(resolved, outputNames) {
+  const expect = {};
+  const problems = [];
+  for (const output of outputNames) {
+    if (!Object.hasOwn(resolved.outputs, output)) {
+      problems.push(`case ${resolved.name} has no expected ${output}`);
+    } else if (!isValidExpectedScalar(resolved.outputs[output])) {
+      problems.push(`case ${resolved.name} has invalid expected value ${JSON.stringify(resolved.outputs[output])} for ${output}`);
+    } else {
+      expect[output] = resolved.outputs[output];
+    }
+  }
+  return { expect, problems };
+}
+
 /** The input names that feed a rule in a compose graph, through every rule it
  *  depends on. */
 export function feedingInputs(graph, ruleLegalId) {
@@ -359,6 +445,28 @@ export function feedingInputs(graph, ruleLegalId) {
   return names;
 }
 
+/**
+ * Direct dependencies of a rule in its compose graph, plus for each transitive
+ * input the direct rule dependency name(s) it feeds into (so ResultOverview's
+ * direct rows can be verified visible even when a sent input is transitive).
+ */
+export function directDependencies(graph, ruleLegalId) {
+  const rules = new Map((graph?.rules ?? []).map((rule) => [rule.legalId, rule]));
+  const inputs = new Map((graph?.inputs ?? []).map((input) => [input.legalId, input.name]));
+  const root = rules.get(ruleLegalId);
+  const directInputs = new Set((root?.inputDeps ?? []).map((dep) => inputs.get(dep) ?? bareName(dep)));
+  const directRules = new Set((root?.ruleDeps ?? []).map((dep) => rules.get(dep)?.name ?? bareName(dep)));
+  const ancestorByInput = new Map();
+  for (const depId of root?.ruleDeps ?? []) {
+    const depName = rules.get(depId)?.name ?? bareName(depId);
+    for (const inputName of feedingInputs(graph, depId)) {
+      if (!ancestorByInput.has(inputName)) ancestorByInput.set(inputName, new Set());
+      ancestorByInput.get(inputName).add(depName);
+    }
+  }
+  return { directInputs, directRules, ancestorByInput };
+}
+
 /** Problems with a compose graph for a rule-focused link: the rule must be
  *  the graph's only own and terminal output, or the result panel can headline
  *  another rule. */
@@ -373,35 +481,89 @@ export function focusProblems(graph, ruleLegalId) {
   return problems;
 }
 
-/** Maps scenario fact keys (form labels or input names) to input names among
- *  those that feed the rule. Returns { facts: { inputName: value }, problems }. */
-export function matchFacts(facts, feeding) {
+/**
+ * Maps scenario fact keys (form labels, registry presentation labels, or input
+ * names) to canonical input names among those that feed the rule. Rejects
+ * colliding spellings within a single set.
+ * Returns { facts: { inputName: value }, problems }.
+ */
+export function matchFacts(facts, feeding, labelsByInput = new Map()) {
+  const labelEntries = labelsByInput instanceof Map
+    ? [...labelsByInput.entries()]
+    : Object.entries(labelsByInput ?? {});
+  const labels = new Map(labelEntries);
   const byNorm = new Map();
+  const addKey = (norm, name) => {
+    const list = byNorm.get(norm) ?? [];
+    if (!list.includes(name)) list.push(name);
+    byNorm.set(norm, list);
+  };
   for (const name of feeding) {
-    const norm = normalizeName(name);
-    byNorm.set(norm, [...(byNorm.get(norm) ?? []), name]);
+    addKey(normalizeName(name), name);
+    const label = labels.get(name);
+    if (typeof label === "string" && label.trim()) addKey(normalizeName(label), name);
   }
   const out = {};
+  const seen = new Map();
   const problems = [];
   for (const [key, value] of Object.entries(facts)) {
     const hits = byNorm.get(normalizeName(key)) ?? [];
-    if (hits.length !== 1) problems.push(hits.length ? `"${key}" matches ${hits.length} inputs (${hits.join(", ")})` : `"${key}" does not feed the rule`);
-    else out[hits[0]] = value;
+    if (hits.length !== 1) {
+      problems.push(hits.length ? `"${key}" matches ${hits.length} inputs (${hits.join(", ")})` : `"${key}" does not feed the rule`);
+      continue;
+    }
+    const target = hits[0];
+    if (seen.has(target)) {
+      problems.push(`"${key}" duplicates "${seen.get(target)}" (both match ${target})`);
+      continue;
+    }
+    seen.set(target, key);
+    out[target] = value;
   }
   return { facts: out, problems };
 }
 
-/** A case's facts limited to the inputs that feed the rule; with skipFalse,
- *  false and 0 answers are left for the engine's defaults. */
-export function caseFacts(resolved, feeding, { skipFalse = false } = {}) {
+/**
+ * A case's facts limited to the inputs that feed the rule; with skipFalse,
+ * false and 0 answers are left for the engine's defaults UNLESS that input was
+ * already set earlier on the open rule (listed in mustReset), in which case it
+ * is kept so the previous answer is cleared rather than resent.
+ */
+export function caseFacts(resolved, feeding, { skipFalse = false, mustReset = new Set() } = {}) {
   const facts = {};
   const dropped = [];
   for (const [name, value] of Object.entries(resolved.inputs)) {
     if (!feeding.has(name)) { dropped.push(name); continue; }
-    if (skipFalse && (value === false || value === 0)) continue;
+    if (skipFalse && (value === false || value === 0) && !mustReset.has(name)) continue;
     facts[name] = value;
   }
   return { facts, dropped };
+}
+
+/**
+ * Picks the <select> option matching a scenario value:
+ * - strings (option labels in YAML) match option.label (or "default — <label>"
+ *   on the value="" default option) BEFORE falling back to option.value, so a
+ *   quoted label like "1" never silently picks a different option whose value
+ *   is "1".
+ * - booleans and numbers match option.value (or the default option labelling
+ *   that value) first, then option.label.
+ * Throws if zero or more than one option matches at the winning tier.
+ */
+export function matchSelectOption(options, value, name = "field") {
+  const target = String(value);
+  const defaultLabel = `default — ${target}`;
+  const isDefaultMatch = (o) => o.value === "" && (o.label === target || o.label === defaultLabel);
+  const byLabel = options.filter((o) => o.label === target || isDefaultMatch(o));
+  const byValue = options.filter((o) => o.value === target || isDefaultMatch(o));
+  const tiers = typeof value === "string" ? [byLabel, byValue] : [byValue, byLabel];
+  for (const matches of tiers) {
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      throw new Error(`${name}: ${JSON.stringify(value)} matches ${matches.length} options (${matches.map((o) => `${o.label}=${JSON.stringify(o.value)}`).join(", ")})`);
+    }
+  }
+  throw new Error(`${name}: no option ${JSON.stringify(value)} (options: ${options.map((o) => o.label).join(", ")})`);
 }
 
 /** How the result panel prints a value (result-explanation.tsx format()). */
@@ -422,21 +584,90 @@ export function valuesEqual(actual, expected) {
 
 /** Whether the panel headline names the rule with the expected value. */
 export function headlineMatches(headline, ruleName, expected) {
-  if (!headline) return false;
+  if (!headline || expected === undefined || expected === null) return false;
   return normalizeName(headline.label) === normalizeName(ruleName) && String(headline.value).trim() === formatValue(expected);
 }
 
+const isRootOnlyVariables = (variables, ruleName) =>
+  !Array.isArray(variables) || variables.length === 0 || (variables.length === 1 && variables[0] === ruleName);
+
 /**
- * The calculation a run's answer came from. A run can send several calculate
- * requests (a check of the root, then a traced request); the answer is the
- * last successful one whose outputs name the rule, preferring requests that
- * asked for it by name.
+ * Resolves the adopted calculate response(s) for a single run, mirroring
+ * viewer-app.tsx's recovery & overflow-merge flow:
+ * - Chunk probes that precede a failed combined trace are NEVER adopted.
+ * - After the last failed request, the adopted primary response is the traced
+ *   response (if it succeeded, even when followed by a single-variable root
+ *   coverage check) or the outputs-only/root fallback.
+ * - If no 200 follows the last failure (because an early root-only fallback was
+ *   saved before probes and combined trace failed), only that saved root-only
+ *   response is adopted — never a chunk probe.
+ * - If a subsequent 200 overflow batch ran after the primary response with
+ *   variables disjoint from the primary response (and not containing ruleName),
+ *   its outputs merge into the adopted outputs.
+ * Returns { primary, overflow, outputs } or null if no adopted response exists.
  */
+export function pickRunResult(exchanges, ruleName) {
+  const ordered = exchanges
+    .map((item, idx) => ({ item, idx }))
+    .sort((a, b) => ((a.item.sentAt ?? a.item.at ?? a.idx) - (b.item.sentAt ?? b.item.at ?? b.idx)) || (a.idx - b.idx))
+    .map(({ item }) => item);
+
+  const hasRoot = (item) => item.status === 200 && isObject(item.outputs) && Object.hasOwn(item.outputs, ruleName);
+  let lastFail = -1;
+  for (let i = 0; i < ordered.length; i++) if (ordered[i].status !== 200) lastFail = i;
+
+  let primaryIdx = -1;
+  const afterFail = [];
+  for (let i = lastFail + 1; i < ordered.length; i++) {
+    if (hasRoot(ordered[i])) afterFail.push(i);
+  }
+  if (afterFail.length) {
+    // If a multi-variable traced response succeeded and was immediately
+    // followed only by a 1-variable [ruleName] root check (viewer-app.tsx
+    // line 1571), keep the traced response; an empty-variables [] fallback
+    // only runs when no traced response succeeded.
+    const lastIdx = afterFail[afterFail.length - 1];
+    const lastItem = ordered[lastIdx];
+    const isSingleRootCheck = Array.isArray(lastItem.variables) && lastItem.variables.length === 1 && lastItem.variables[0] === ruleName;
+    if (isSingleRootCheck && afterFail.length >= 2) {
+      const prevIdx = afterFail[afterFail.length - 2];
+      if (Array.isArray(ordered[prevIdx].variables) && ordered[prevIdx].variables.length > 1) {
+        primaryIdx = prevIdx;
+      } else {
+        primaryIdx = lastIdx;
+      }
+    } else {
+      primaryIdx = lastIdx;
+    }
+  } else if (lastFail >= 0) {
+    // Early saved root-only fallback before failed probes/retry (line 1534 -> 1572).
+    for (let i = lastFail - 1; i >= 0; i--) {
+      if (hasRoot(ordered[i]) && isRootOnlyVariables(ordered[i].variables, ruleName)) {
+        primaryIdx = i;
+        break;
+      }
+    }
+  }
+  if (primaryIdx < 0) return null;
+
+  const primary = ordered[primaryIdx];
+  const primaryVars = new Set(Array.isArray(primary.variables) ? primary.variables : []);
+  let overflow = null;
+  for (let i = primaryIdx + 1; i < ordered.length; i++) {
+    const candidate = ordered[i];
+    if (candidate.status !== 200 || !isObject(candidate.outputs)) continue;
+    if (!Array.isArray(candidate.variables) || candidate.variables.length === 0) continue;
+    if (candidate.variables.includes(ruleName)) continue;
+    if (primaryVars.size > 0 && candidate.variables.some((v) => primaryVars.has(v))) continue;
+    overflow = candidate;
+  }
+  const outputs = overflow ? { ...primary.outputs, ...overflow.outputs } : { ...primary.outputs };
+  return { primary, overflow, outputs };
+}
+
+/** The adopted primary calculation for the open rule (see pickRunResult). */
 export function pickCalculation(exchanges, ruleName) {
-  const usable = exchanges.filter((item) => item.status === 200 && item.outputs && Object.hasOwn(item.outputs, ruleName));
-  const named = usable.filter((item) => Array.isArray(item.variables) && item.variables.includes(ruleName));
-  const chosen = (named.length ? named : usable).at(-1);
-  return chosen ?? null;
+  return pickRunResult(exchanges, ruleName)?.primary ?? null;
 }
 
 /** A form control's value as the run should send it: "" is the default
@@ -452,39 +683,71 @@ export function controlAnswer(raw) {
  * Problems with the facts a run sent, given what the form shows. expected
  * maps each fact the scenario set on the open rule to controlAnswer() of its
  * control; sent is the request's facts (keys may be legal ids); applied is the
- * response's applied list, or null when the response has none. A fact left at
- * its default (the engine's own, which the form names) needs nothing; every
- * other fact must travel with the value the form shows and, when the response
- * lists them, be applied.
+ * response's applied list. Every non-default fact must travel with the value
+ * the form shows, no extra facts may be sent unexpectedly, and whenever any
+ * fact is sent the response must include an applied list naming it.
  */
 export function sentFactProblems(expected, sent, applied) {
   const problems = [];
   const sentByName = new Map(Object.entries(sent ?? {}).map(([key, value]) => [bareName(key), value]));
-  const appliedNames = Array.isArray(applied) ? new Set(applied.map(bareName)) : null;
+  const hasApplied = Array.isArray(applied);
+  const appliedNames = hasApplied ? new Set(applied.map(bareName)) : null;
+  let anySentOrExpected = sentByName.size > 0;
   for (const [name, answer] of Object.entries(expected)) {
     if (answer.isDefault) continue;
+    anySentOrExpected = true;
     const has = sentByName.has(name);
     const value = sentByName.get(name);
     if (!has) problems.push(`${name}: the field shows ${JSON.stringify(answer.value)}, but the run didn't send it`);
     else if (!valuesEqual(value, answer.value)) problems.push(`${name}: the field shows ${JSON.stringify(answer.value)}, but the run sent ${JSON.stringify(value)}`);
     else if (appliedNames && !appliedNames.has(name)) problems.push(`${name}: the run sent it, but the engine didn't apply it`);
   }
+  for (const [name, value] of sentByName) {
+    if (!Object.hasOwn(expected, name) || expected[name].isDefault) {
+      problems.push(`${name}: the run sent ${JSON.stringify(value)}, which the scenario didn't set`);
+    }
+  }
+  if (anySentOrExpected && !hasApplied) {
+    problems.push("the calculate response did not include an applied facts list");
+  }
   return problems;
 }
 
 /**
- * Checks the result table against the facts the run sent. answers maps each
- * fact the scenario set on the open rule to controlAnswer() of its control;
- * rows are the table's { label, value } texts. A sent fact's row must show the
- * value sent. A fact left at its default goes unsent, and the table may call
- * it "Not reported" (axiom.org#438); that is noted, not failed. A fact with no
- * row (an input deeper than the rule's own) is noted too. `show` lists the
- * labels of the rows a viewer should see: the sent facts'.
+ * Checks the result panel against the facts the run sent. answers maps each
+ * fact (both scenario-set controls and any extra facts from calc.facts) to
+ * controlAnswer() of its value; rows are ResultOverview's { label, value }
+ * rows; reviewInputs are the "Inputs to review" panel's { label, value } items.
+ *
+ * - Every sent direct input must have a unique row in ResultOverview showing
+ *   its value (and its label is returned in `show` to verify on-screen
+ *   visibility with the headline).
+ * - A sent transitive input (not a direct inputDep of the open rule when
+ *   directInputs is supplied) has no direct row in ResultOverview; it must
+ *   show its sent value in Inputs to review (when reviewInputs is supplied),
+ *   and its direct ancestor rule row(s) in ResultOverview are added to `show`.
+ * - Missing a row for a sent direct input (or missing everywhere for a
+ *   transitive input) fails the take.
+ * - A fact left at its default goes unsent and is noted under notReported or
+ *   missing.
  */
-export function resultRowProblems(answers, rows) {
+export function resultRowProblems(answers, rows, { reviewInputs = null, directInputs = null, ancestorByInput = null } = {}) {
   const byName = new Map();
-  for (const row of rows) byName.set(normalizeName(row.label), [...(byName.get(normalizeName(row.label)) ?? []), row]);
-  const out = { problems: [], show: [], notReported: [], missing: [] };
+  for (const row of rows) {
+    const norm = normalizeName(row.label);
+    byName.set(norm, [...(byName.get(norm) ?? []), row]);
+  }
+  const reviewByName = reviewInputs
+    ? reviewInputs.reduce((map, row) => {
+        const norm = normalizeName(row.label);
+        map.set(norm, [...(map.get(norm) ?? []), row]);
+        return map;
+      }, new Map())
+    : null;
+  const out = { problems: [], show: [], notReported: [], missing: [], transitive: [] };
+  const addShow = (label) => {
+    if (!out.show.includes(label)) out.show.push(label);
+  };
   for (const [name, answer] of Object.entries(answers)) {
     const matches = byName.get(normalizeName(name)) ?? [];
     if (matches.length > 1) {
@@ -492,26 +755,56 @@ export function resultRowProblems(answers, rows) {
       continue;
     }
     const row = matches[0];
-    if (!row) {
-      out.missing.push(name);
-      continue;
-    }
     if (answer.isDefault) {
-      if (row.value === formatValue(undefined)) out.notReported.push(name);
+      if (!row) out.missing.push(name);
+      else if (row.value === formatValue(undefined)) out.notReported.push(name);
       continue;
     }
-    out.show.push(row.label);
-    if (!tableShows(row.value, answer.value)) out.problems.push(`${name}: the result table shows ${JSON.stringify(row.value)}, not ${JSON.stringify(formatValue(answer.value))}`);
+    if (row) {
+      addShow(row.label);
+      if (!tableShows(row.value, answer.value)) {
+        out.problems.push(`${name}: the result table shows ${JSON.stringify(row.value)}, not ${JSON.stringify(formatValue(answer.value))}`);
+      }
+      continue;
+    }
+    const isTransitive = directInputs instanceof Set && !directInputs.has(name);
+    if (isTransitive && reviewByName) {
+      const revMatches = reviewByName.get(normalizeName(name)) ?? [];
+      if (revMatches.length > 1) {
+        out.problems.push(`${name}: ${revMatches.length} Inputs to review entries carry this label`);
+      } else if (revMatches.length === 0) {
+        out.problems.push(`${name}: the run sent ${JSON.stringify(answer.value)}, but neither the result table nor Inputs to review shows it`);
+      } else {
+        out.transitive.push(name);
+        if (!tableShows(revMatches[0].value, answer.value)) {
+          out.problems.push(`${name}: Inputs to review shows ${JSON.stringify(revMatches[0].value)}, not ${JSON.stringify(formatValue(answer.value))}`);
+        }
+        const ancestors = ancestorByInput?.get(name);
+        if (ancestors) {
+          for (const ancestor of ancestors) {
+            const ancRows = byName.get(normalizeName(ancestor)) ?? [];
+            if (ancRows.length === 1) addShow(ancRows[0].label);
+          }
+        }
+      }
+      continue;
+    }
+    out.missing.push(name);
+    out.problems.push(`${name}: the run sent ${JSON.stringify(answer.value)}, but the result table has no row for it`);
   }
   return out;
 }
 
+const NUMERIC_CELL = /^-?\d[\d,]*(?:\.\d+)?$/;
+
 function tableShows(text, value) {
+  const trimmed = String(text ?? "").trim();
   if (typeof value === "number") {
-    const shown = Number(String(text).replace(/,/g, ""));
-    return Number.isFinite(shown) && shown === value;
+    if (!trimmed || !NUMERIC_CELL.test(trimmed)) return false;
+    const shown = Number(trimmed.replace(/,/g, ""));
+    return Number.isFinite(shown) && Math.abs(shown - value) <= 1e-9 * Math.max(1, Math.abs(value));
   }
-  return text === formatValue(value);
+  return trimmed === formatValue(value);
 }
 
 /**
@@ -570,7 +863,7 @@ export function scrollMillis(dy) {
 export function rateWait(times, now, { rateMax = DEFAULTS.rateMax, rateWindowSeconds = DEFAULTS.rateWindowSeconds, rateReserve = DEFAULTS.rateReserve } = {}) {
   const windowMs = rateWindowSeconds * 1000;
   const recent = times.filter((t) => now - t < windowMs).sort((a, b) => a - b);
-  const allowed = rateMax - rateReserve;
+  const allowed = Math.max(0, rateMax - rateReserve);
   if (recent.length <= allowed) return 0;
   // Wait until enough of the oldest requests leave the window.
   return recent[recent.length - allowed - 1] + windowMs - now + 50;
@@ -618,14 +911,37 @@ export function buildTimeline(events, lead) {
   return windows;
 }
 
-/** Problems with a timeline: overlap, disorder, or a window that ends before it starts. */
-export function timelineProblems(timeline) {
+/** Frame indices k whose timestamp k/fps satisfies drawtext's half-open window. */
+function windowFrameRange(window, fps, duration) {
+  const fromRounded = Number(window.from.toFixed(3));
+  const toRounded = window.to === null ? null : Number(window.to.toFixed(3));
+  const totalFrames = duration !== null && duration !== undefined ? Math.max(0, Math.round(duration * fps)) : null;
+  const firstFrame = Math.ceil(fromRounded * fps - 1e-9);
+  const endLimit = toRounded !== null
+    ? Math.ceil(toRounded * fps - 1e-9) - 1
+    : totalFrames !== null
+      ? totalFrames - 1
+      : firstFrame;
+  const lastFrame = totalFrames !== null ? Math.min(endLimit, totalFrames - 1) : endLimit;
+  return { firstFrame: Math.max(0, firstFrame), lastFrame };
+}
+
+/** Problems with a timeline: overlap, disorder, a window that ends before it
+ *  starts, or (when fps is given) a window that contains zero output frames. */
+export function timelineProblems(timeline, { fps = null, duration = null } = {}) {
   const problems = [];
   timeline.forEach((window, i) => {
     if (window.to !== null && !(window.to > window.from)) problems.push(`${window.id}: ends at ${window.to} before it starts at ${window.from}`);
     const next = timeline[i + 1];
     if (next && (window.to === null || window.to > next.from + 1e-9)) problems.push(`${window.id} overlaps ${next.id}`);
     if (window.to === null && next) problems.push(`${window.id} runs to the end but ${next.id} follows`);
+    if (fps !== null) {
+      const { firstFrame, lastFrame } = windowFrameRange(window, fps, duration);
+      if (lastFrame < firstFrame) {
+        const end = window.to === null ? duration : window.to;
+        problems.push(`${window.id}: window [${window.from.toFixed(3)}, ${end === null ? "end" : end.toFixed(3)}) has no output frame at ${fps} fps`);
+      }
+    }
   });
   return problems;
 }
@@ -673,10 +989,10 @@ export function captionFilters(timeline, { width, height, band, fontSize, lineGa
 }
 
 /**
- * Advance widths from a TrueType or OpenType font file's bytes (its head, hhea,
- * hmtx and cmap tables), to measure caption lines in the font ffmpeg draws
- * them with. Returns { unitsPerEm, glyph, advance }: glyph(codePoint) is the
- * glyph id, 0 when the font has none; advance(glyphId) is in font units.
+ * Advance widths and outline-table checks from a TrueType or OpenType font
+ * file's bytes (its head, hhea, maxp, hmtx, cmap, and glyf/loca or CFF
+ * tables), to measure caption lines in the font ffmpeg draws them with.
+ * Returns { unitsPerEm, ascent, descent, glyph, advance, lsb }.
  */
 export function fontMetrics(bytes) {
   const data = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
@@ -686,17 +1002,47 @@ export function fontMetrics(bytes) {
     const kind = { 0x74746366: "a font collection (.ttc)", 0x774f4646: "a WOFF font", 0x774f4632: "a WOFF2 font" }[signature] ?? "not a TrueType or OpenType font";
     throw new Error(`the caption font is ${kind}; name a single .ttf or .otf file`);
   }
-  const tables = {};
-  for (let i = 0; i < data.getUint16(4); i++) {
+  const numTables = data.getUint16(4);
+  if (12 + numTables * 16 > bytes.byteLength) throw new Error("the font table directory is truncated");
+  const tables = Object.create(null);
+  const lengths = Object.create(null);
+  for (let i = 0; i < numTables; i++) {
     const at = 12 + i * 16;
     const tag = String.fromCharCode(data.getUint8(at), data.getUint8(at + 1), data.getUint8(at + 2), data.getUint8(at + 3));
-    tables[tag] = data.getUint32(at + 8);
+    const offset = data.getUint32(at + 8);
+    const length = data.getUint32(at + 12);
+    if (offset + length > bytes.byteLength) throw new Error(`the font's ${tag} table extends past the end of the file`);
+    tables[tag] = offset;
+    lengths[tag] = length;
   }
-  for (const tag of ["head", "hhea", "hmtx", "cmap"]) if (tables[tag] === undefined) throw new Error(`the font has no ${tag} table`);
+  for (const tag of ["head", "hhea", "hmtx", "cmap", "maxp"]) {
+    if (tables[tag] === undefined) throw new Error(`the font has no ${tag} table`);
+  }
+  if (signature === 0x4f54544f) {
+    const hasCff = (tables["CFF "] !== undefined && lengths["CFF "] > 0) || (tables.CFF2 !== undefined && lengths.CFF2 > 0);
+    if (!hasCff) throw new Error("the OpenType CFF font has no renderable CFF/CFF2 outline table");
+  } else {
+    if (tables.glyf === undefined || tables.loca === undefined || lengths.glyf === 0 || lengths.loca === 0) {
+      throw new Error("the TrueType font has no renderable glyf/loca outline tables");
+    }
+  }
+  if (lengths.head < 54 || lengths.hhea < 36 || lengths.maxp < 6) throw new Error("the font's metric tables are truncated");
   const unitsPerEm = data.getUint16(tables.head + 18);
+  const ascent = data.getInt16(tables.hhea + 4);
+  const descent = data.getInt16(tables.hhea + 6);
   const numberOfHMetrics = data.getUint16(tables.hhea + 34);
+  const numGlyphs = data.getUint16(tables.maxp + 4);
+  if (unitsPerEm === 0) throw new Error("the font has unitsPerEm = 0");
+  if (numberOfHMetrics === 0 || numGlyphs === 0) throw new Error("the font has no glyphs or horizontal metrics");
+  if (lengths.hmtx < 4 * numberOfHMetrics) throw new Error("the font's hmtx table is truncated");
+
   // Glyphs past the last full metric share its advance.
   const advance = (glyphId) => data.getUint16(tables.hmtx + 4 * Math.min(glyphId, numberOfHMetrics - 1));
+  const lsb = (glyphId) => {
+    if (glyphId < numberOfHMetrics) return data.getInt16(tables.hmtx + 4 * glyphId + 2);
+    const offset = 4 * numberOfHMetrics + 2 * (glyphId - numberOfHMetrics);
+    return offset + 2 <= lengths.hmtx ? data.getInt16(tables.hmtx + offset) : 0;
+  };
 
   // A Unicode cmap subtable: format 12 (all of Unicode) if there is one, else
   // format 4 (the Basic Multilingual Plane).
@@ -706,6 +1052,7 @@ export function fontMetrics(bytes) {
     const platform = data.getUint16(at);
     const encoding = data.getUint16(at + 2);
     const offset = tables.cmap + data.getUint32(at + 4);
+    if (offset + 2 > bytes.byteLength) continue;
     if (platform === 0 || (platform === 3 && (encoding === 1 || encoding === 10))) subtables.push({ format: data.getUint16(offset), offset });
   }
   const sub = subtables.find((s) => s.format === 12) ?? subtables.find((s) => s.format === 4);
@@ -744,60 +1091,90 @@ export function fontMetrics(bytes) {
       return 0;
     };
   }
-  return { unitsPerEm, glyph, advance };
+  return { unitsPerEm, ascent, descent, glyph, advance, lsb };
 }
 
 /** A line's width in pixels at fontSize, and the characters the font has no glyph for. */
 export function textWidth(text, metrics, fontSize) {
   let units = 0;
+  let leftOverhang = 0;
+  let first = true;
   const missing = [];
   for (const ch of text) {
     const id = metrics.glyph(ch.codePointAt(0));
     if (id === 0) missing.push(ch);
+    if (first && typeof metrics.lsb === "function") {
+      leftOverhang = Math.max(0, -metrics.lsb(id));
+      first = false;
+    }
     units += metrics.advance(id);
   }
-  return { width: (units * fontSize) / metrics.unitsPerEm, missing };
+  return { width: ((units + leftOverhang) * fontSize) / metrics.unitsPerEm, missing };
 }
 
 /**
  * Measures each caption's lines, split as the band shows them, in the caption
- * font. A line wider than the video less video.sideMargin at either side, or a
- * character the font has no glyph for (ffmpeg would draw a box), is a problem.
- * Widths sum the glyphs' advances and leave out kerning, so they can differ
- * slightly from the drawn line; the margin absorbs that.
+ * font. Uses ceiling pixels (never rounds down) and also checks the font's
+ * ascent-to-descent height against the band under the accent rule.
  */
 export function captionFit(captions, video, metrics) {
   const room = video.width - 2 * video.sideMargin;
+  const availHeight = video.band - video.ruleHeight;
+  const lineHeight = metrics.ascent > metrics.descent
+    ? Math.max(video.fontSize, Math.ceil(((metrics.ascent - metrics.descent) * video.fontSize) / metrics.unitsPerEm))
+    : video.fontSize;
   const lines = [];
   const problems = [];
   for (const [id, text] of Object.entries(captions)) {
-    for (const line of splitCaption(text, video)) {
+    const split = splitCaption(text, video);
+    const totalHeight = split.length * lineHeight + (split.length - 1) * video.lineGap;
+    if (totalHeight > availHeight) {
+      problems.push(`captions.${id}: ${split.length} rendered line${split.length === 1 ? "" : "s"} need ${totalHeight} px vertically (${lineHeight} px line height), exceeding the ${availHeight} px band under the rule`);
+    }
+    for (const line of split) {
       const { width, missing } = textWidth(line, metrics, video.fontSize);
-      lines.push({ id, text: line, width: Math.round(width) });
-      if (Math.round(width) > room) problems.push(`captions.${id}: "${line}" is ${Math.round(width)} px wide; the band leaves ${room} px (video.side_margin is ${video.sideMargin} px at each side)`);
+      const px = Math.ceil(width);
+      lines.push({ id, text: line, width: px });
+      if (px > room) problems.push(`captions.${id}: "${line}" is ${px} px wide; the band leaves ${room} px (video.side_margin is ${video.sideMargin} px at each side)`);
       if (missing.length) problems.push(`captions.${id}: the caption font has no glyph for ${[...new Set(missing)].map((ch) => JSON.stringify(ch)).join(", ")}`);
     }
   }
-  return { room, lines, problems };
+  return { room, lineHeight, lines, problems };
 }
 
-/** When to take each caption's still from the finished video: inside its
- *  window, up to 2.5 s in (results have settled by then). */
-export function stillTimes(timeline, duration) {
+/**
+ * When to take each caption's still from the finished video: strictly inside
+ * its window, up to 2.5 s in (results have settled by then). When fps is given,
+ * snaps to an exact output frame inside drawtext's half-open window so the
+ * extracted still always shows that caption.
+ */
+export function stillTimes(timeline, duration, { fps = null } = {}) {
   return timeline.map((window) => {
     const end = Math.min(window.to ?? duration, duration);
-    const t = window.from + Math.min((end - window.from) / 2, 2.5);
-    return { id: window.id, t: Math.max(0, Math.min(t, duration - 0.05)) };
+    const desired = window.from + Math.min(Math.max(0, end - window.from) / 2, 2.5);
+    if (fps !== null) {
+      const { firstFrame, lastFrame } = windowFrameRange(window, fps, duration);
+      if (lastFrame < firstFrame) {
+        throw new Error(`caption ${window.id} has no output frame in [${window.from}, ${end}) at ${fps} fps`);
+      }
+      const chosen = Math.max(firstFrame, Math.min(lastFrame, Math.round(desired * fps)));
+      return { id: window.id, t: Number((chosen / fps).toFixed(6)), frame: chosen };
+    }
+    const maxT = end > window.from + 0.05 ? end - 0.05 : window.from + Math.max(0, end - window.from) / 2;
+    const t = Math.max(window.from, Math.min(desired, maxT));
+    return { id: window.id, t };
   });
 }
 
 /**
  * An ffconcat list that plays the screencast's frames on the video's clock.
  * Frames are { file, t }, t in seconds on the take's clock, in order; Chrome
- * sends one only when the page changes, so each holds until the next. The
- * video runs from `from` to `to`: the frame showing at `from` opens it.
+ * sends one only when the page changes, so each holds until the next.
+ * When `fps` is given, samples one entry per output frame at `from + k / fps`
+ * (used with `-r <fps>` before `-f concat` in ffmpeg), avoiding image2's
+ * default 25 Hz time-base quantization at higher frame rates.
  */
-export function concatList(frames, from, to) {
+export function concatList(frames, from, to, fps = null) {
   if (!(to > from)) throw new Error(`the video would end (${to}) before it starts (${from})`);
   let first = 0;
   for (let i = 0; i < frames.length; i++) if (frames[i].t <= from) first = i;
@@ -805,6 +1182,16 @@ export function concatList(frames, from, to) {
   if (!kept.length) throw new Error("the screencast sent no frames");
   const quote = (file) => `'${file.replace(/'/g, "'\\''")}'`;
   const lines = ["ffconcat version 1.0"];
+  if (fps !== null) {
+    const totalFrames = Math.max(1, Math.round((to - from) * fps));
+    let cursor = 0;
+    for (let k = 0; k < totalFrames; k++) {
+      const t = from + k / fps;
+      while (cursor + 1 < kept.length && kept[cursor + 1].t <= t + 1e-9) cursor++;
+      lines.push(`file ${quote(kept[cursor].file)}`);
+    }
+    return `${lines.join("\n")}\n`;
+  }
   kept.forEach((frame, i) => {
     const start = i === 0 ? from : frame.t;
     const end = i + 1 < kept.length ? kept[i + 1].t : to;
@@ -816,7 +1203,37 @@ export function concatList(frames, from, to) {
   return `${lines.join("\n")}\n`;
 }
 
-/** Mean absolute difference of two equal-length 8-bit grey frames. */
+/**
+ * Checks that Chrome's screencast kept delivering fresh frames across the
+ * recorded window and after each visual checkpoint (such as a run rendering
+ * its result). Catches stalled screencasts that would otherwise hold a single
+ * pre-run JPEG under every caption.
+ */
+export function captureProblems(frames, { from, to, checkpoints = [] } = {}) {
+  const problems = [];
+  if (!frames.length) return ["the screencast captured no frames"];
+  const inWindow = frames.filter((f) => f.t >= from && f.t <= to);
+  if (checkpoints.length > 0) {
+    if (frames.length < 2) {
+      problems.push(`the screencast captured only ${frames.length} frame across the take`);
+    }
+    const hashes = new Set(inWindow.map((f) => f.sha256).filter(Boolean));
+    if (inWindow.length > 0 && hashes.size === 1) {
+      problems.push("the screencast frames never changed after recording started");
+    }
+    for (const cp of checkpoints) {
+      const after = frames.filter((f) => f.t >= cp.afterT);
+      if (!after.length) {
+        problems.push(`the screencast stalled before ${cp.label} (last frame at ${frames[frames.length - 1].t.toFixed(2)} s, needed >= ${cp.afterT.toFixed(2)} s)`);
+      } else if (cp.beforeHash && after.every((f) => f.sha256 && f.sha256 === cp.beforeHash)) {
+        problems.push(`the screencast never updated visually after ${cp.label}`);
+      }
+    }
+  }
+  return problems;
+}
+
+/** Mean absolute difference of two equal-length 8-bit buffers (grey or RGB). */
 export function frameDiff(a, b) {
   let sum = 0;
   for (let i = 0; i < a.length; i++) sum += Math.abs(a[i] - b[i]);
@@ -824,28 +1241,84 @@ export function frameDiff(a, b) {
 }
 
 /**
- * One- or two-frame flashes in the page: a frame that differs from the one
- * before it while the frame one or two later matches that earlier frame
- * again. (Playwright's own recording blinked this way at each VP8 keyframe,
- * every 5.12 s.) Returns [{ frame, span, diff, back }], frame 0-based.
- * The defaults suit 160x90 grey frames: on three takes made that way the
- * flashes measured 0.32 to 0.94 against the frame before and 0.01 to 0.21
- * against the frame after, and nothing else in them matched.
+ * Maximum mean-absolute difference across `tileSize x tileSize` blocks in an
+ * interleaved image (`width * height * channels`). Catches small localized
+ * transients (such as a 9-pixel bright flash) that average below a whole-frame
+ * threshold.
  */
-export function findFlashes(frames, { threshold = 0.3, ratio = 0.3 } = {}) {
+function maxTileFlash(prev, mid, next, width, height, channels, tileSize, tileThreshold, ratio) {
+  let worst = null;
+  for (let ty = 0; ty < height; ty += tileSize) {
+    const yEnd = Math.min(height, ty + tileSize);
+    for (let tx = 0; tx < width; tx += tileSize) {
+      const xEnd = Math.min(width, tx + tileSize);
+      let sumIn = 0;
+      let sumOut = 0;
+      let sumBack = 0;
+      let count = 0;
+      for (let y = ty; y < yEnd; y++) {
+        for (let x = tx; x < xEnd; x++) {
+          const base = (y * width + x) * channels;
+          for (let c = 0; c < channels; c++) {
+            const p = prev[base + c];
+            const m = mid[base + c];
+            const n = next[base + c];
+            sumIn += Math.abs(p - m);
+            sumOut += Math.abs(m - n);
+            sumBack += Math.abs(p - n);
+            count++;
+          }
+        }
+      }
+      if (!count) continue;
+      const diffIn = sumIn / count;
+      const diffOut = sumOut / count;
+      const back = sumBack / count;
+      const edge = Math.min(diffIn, diffOut);
+      if (edge >= tileThreshold && back < edge * ratio) {
+        if (!worst || edge > worst.diff) worst = { diff: edge, back, local: true };
+      }
+    }
+  }
+  return worst;
+}
+
+/**
+ * One- or two-frame flashes in the page: a frame (or pair of frames) that
+ * jumps away from both its predecessor and its successor much more than those
+ * surrounding frames differ from each other. Using both diff(prev, mid) and
+ * diff(mid, next) against diff(prev, next) catches flashes even during smooth
+ * scrolling, supports RGB24 frames (catching color-only flashes), and (when
+ * width and height are supplied) also checks local tiles so small bright
+ * transients cannot hide in a page-wide average.
+ */
+export function findFlashes(frames, { threshold = 0.3, ratio = 0.3, width = null, height = null, channels = 1, tileSize = 8, tileThreshold = 12 } = {}) {
   const hits = [];
+  const checkTiles = Number.isInteger(width) && Number.isInteger(height) && width > 0 && height > 0;
   for (let i = 1; i + 1 < frames.length; i++) {
-    const diff = frameDiff(frames[i - 1], frames[i]);
-    if (diff < threshold) continue;
+    const diffIn = frameDiff(frames[i - 1], frames[i]);
+    let matched = null;
     for (const span of [1, 2]) {
       const j = i + span;
       if (j >= frames.length) break;
+      const diffOut = frameDiff(frames[i + span - 1], frames[j]);
       const back = frameDiff(frames[i - 1], frames[j]);
-      if (back < diff * ratio) {
-        hits.push({ frame: i, span, diff, back });
-        i = j - 1;
+      const edge = Math.min(diffIn, diffOut);
+      if (edge >= threshold && back < edge * ratio) {
+        matched = { frame: i, span, diff: diffIn, back };
         break;
       }
+      if (checkTiles) {
+        const local = maxTileFlash(frames[i - 1], frames[i], frames[j], width, height, channels, tileSize, tileThreshold, ratio);
+        if (local) {
+          matched = { frame: i, span, diff: local.diff, back: local.back, local: true };
+          break;
+        }
+      }
+    }
+    if (matched) {
+      hits.push(matched);
+      i = matched.frame + matched.span - 1;
     }
   }
   return hits;

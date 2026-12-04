@@ -4,9 +4,12 @@ name: Record walkthroughs
 # - workflow_dispatch: record one scenario and keep the video as an artifact.
 # - pull_request touching the recorder: record every regression scenario
 #   against production, so a recorder change is tested on the real app.
-# - nightly: record every regression scenario again, so an app change that
-#   breaks a recording fails here within a day. (Vercel previews sit behind
+# - schedule (daily, best-effort under GitHub Actions scheduling): record every
+#   regression scenario again against production. (Vercel previews sit behind
 #   SSO, so the recorder runs against production.)
+#
+# Runs share one concurrency group so PRs, dispatches, and scheduled runs do not
+# contend for production's per-IP calculate rate limit.
 
 on:
   workflow_dispatch:
@@ -36,8 +39,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: record-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: record-production
+  cancel-in-progress: false
 
 jobs:
   record:
@@ -68,21 +71,48 @@ jobs:
           SCENARIO: ${{ inputs.scenario }}
           BASE: ${{ inputs.base }}
         run: |
-          set -u
+          set -euo pipefail
+          declare -a scenarios=()
           if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            scenarios="$SCENARIO"
+            if [ ! -f "$SCENARIO" ]; then
+              echo "Scenario file not found: $SCENARIO" >&2
+              exit 1
+            fi
+            scenarios=("$SCENARIO")
           else
-            scenarios=$(grep -lxF 'regression: true' scenarios/*.yaml)
+            while IFS= read -r -d '' file; do
+              scenarios+=("$file")
+            done < <(node --input-type=module -e '
+              import fs from "node:fs";
+              import path from "node:path";
+              import yaml from "js-yaml";
+              import { isRegressionScenario } from "./lib.mjs";
+              const dir = "scenarios";
+              const files = fs.readdirSync(dir).filter((f) => f.endsWith(".yaml")).sort();
+              for (const file of files) {
+                const full = path.join(dir, file);
+                const doc = yaml.load(fs.readFileSync(full, "utf8"));
+                if (isRegressionScenario(doc)) process.stdout.write(`${full}\0`);
+              }
+            ')
             BASE=https://axiom.org
           fi
+          if [ "${#scenarios[@]}" -eq 0 ]; then
+            echo "No scenarios selected" >&2
+            exit 1
+          fi
+          rate_log="$(mktemp)"
+          trap 'rm -f "$rate_log"' EXIT
           status=0
-          for file in $scenarios; do
+          for file in "${scenarios[@]}"; do
             name=$(basename "$file" .yaml)
             echo "::group::$name"
-            node record.mjs --scenario "$file" --base "$BASE" --out "out/$name" || status=1
+            if ! node record.mjs --scenario "$file" --base "$BASE" --out "out/$name" --rate-log "$rate_log"; then
+              status=1
+            fi
             echo "::endgroup::"
           done
-          exit $status
+          exit "$status"
 
       - name: Summarize
         if: always()
@@ -91,20 +121,32 @@ jobs:
             [ -f "$log" ] || continue
             node -e '
               const log = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
-              const lines = [`### ${log.scenario}`, "", "| Rule | Expected | API | Headline | OK |", "| --- | --- | --- | --- | --- |"];
-              for (const run of log.runs) for (const check of run.checks)
-                lines.push(`| ${check.output} | ${JSON.stringify(check.expected)} | ${JSON.stringify(check.api)} | ${run.headline ? run.headline.label + " " + run.headline.value : "none"} | ${check.ok && run.headlineOk ? "yes" : "NO"} |`);
+              const status = log.failures.length === 0 ? "PASS" : `FAIL (${log.failures.length} failure${log.failures.length === 1 ? "" : "s"})`;
+              const lines = [`### ${log.scenario} — ${status}`, "", "| Rule | Expected | API | Headline | Run OK |", "| --- | --- | --- | --- | --- |"];
+              for (const run of log.runs) for (const check of run.checks) {
+                const runOk = run.ok !== undefined ? (run.ok && check.ok) : (check.ok && run.headlineOk);
+                lines.push(`| ${check.output} | ${JSON.stringify(check.expected)} | ${JSON.stringify(check.api)} | ${run.headline ? run.headline.label + " " + run.headline.value : "none"} | ${runOk ? "yes" : "NO"} |`);
+              }
               if (log.video) lines.push("", `Video: ${log.video.file}, ${log.video.seconds.toFixed(1)} s, ${log.video.width}x${log.video.height}`);
               for (const failure of log.failures) lines.push(`- FAIL ${failure}`);
               console.log(lines.join("\n") + "\n");
             ' "$log" >> "$GITHUB_STEP_SUMMARY"
           done
 
-      - name: Keep the take
-        if: always() && (github.event_name != 'schedule' || failure())
+      - name: Keep passing take
+        if: success() && github.event_name != 'schedule'
         uses: actions/upload-artifact@v4
         with:
           name: walkthrough-${{ github.run_id }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: ignore
+
+      - name: Keep failed take diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: failed-walkthrough-${{ github.run_id }}
           path: out/
           retention-days: 14
           if-no-files-found: ignore

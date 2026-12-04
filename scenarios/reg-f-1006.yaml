@@ -1,7 +1,7 @@
 # Regulation F walkthrough: two debt-collection rules run on scenarios.
 # It reproduces the 2026-11-30 Reg F demo video step for step, and the
-# walkthrough workflow runs it after each production deploy, so an app change
-# that breaks a recording shows up there.
+# walkthrough workflow runs it against production on recorder PRs and on a
+# daily schedule, so an app change that breaks a recording shows up there.
 name: reg-f-1006
 title: "Regulation F: time-barred debt and disputes"
 regression: true
