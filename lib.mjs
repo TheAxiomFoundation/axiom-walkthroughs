@@ -422,26 +422,29 @@ export function normalizeScenario(raw) {
   return { name, title: typeof raw.title === "string" ? raw.title : name, regression: raw.regression === true, base, video, rules, captions, steps };
 }
 
-/** Bare names from a companion-test key: "<file>#input.<name>" or "<file>#<name>". */
+function localName(key) {
+  return key.slice(key.lastIndexOf("#") + 1);
+}
+
+/** Bare input names from "<file>#input.<name>" or "<file>#<name>" keys. */
 function bareName(key) {
-  const hash = String(key).lastIndexOf("#");
-  const tail = hash >= 0 ? String(key).slice(hash + 1) : String(key);
+  const tail = localName(String(key));
   return tail.startsWith("input.") ? tail.slice("input.".length) : tail;
 }
 
-// Form/result checks use bare input names. Refuse a collision between module
-// identities rather than silently merging distinct facts under one name.
-function qualifiedInputProblems(keys) {
+// Form and result checks use bare names, which must identify one module.
+function qualifiedNameProblems(keys, kind, nameOf) {
   const problems = [];
   const seen = new Map();
   for (const key of new Set(keys)) {
     const id = String(key);
     const split = id.lastIndexOf("#");
     if (split < 0) continue;
-    const name = bareName(id);
+    const name = nameOf(id);
     const module = id.slice(0, split);
     if (seen.has(name) && seen.get(name) !== module) {
-      problems.push(`ambiguous input ${name}: qualified in both ${seen.get(name)} and ${module}`);
+      const modules = [seen.get(name), module].sort();
+      problems.push(`ambiguous ${kind} ${name}: qualified in both ${modules.join(" and ")}`);
     } else seen.set(name, module);
   }
   return problems;
@@ -459,7 +462,7 @@ function isValidExpectedScalar(value) {
 
 /**
  * One case from a parsed .test.yaml (a list of { name, period, input, output }),
- * preserving input keys for graph validation. Output keys use rule names and
+ * preserving input and output keys for graph validation. Output values of
  * holds/not_holds map to true/false.
  */
 export function resolveCase(doc, caseName) {
@@ -468,29 +471,42 @@ export function resolveCase(doc, caseName) {
   const found = cases.filter((item) => item?.name === caseName);
   if (found.length !== 1) throw new Error(`the tests file has ${found.length} cases named "${caseName}"`);
   const item = found[0];
-  const collisions = qualifiedInputProblems(Object.keys(item.input ?? {}));
+  const period = item.period;
+  if (period !== undefined && (typeof period !== "string" || !MONTH.test(period))) {
+    throw new Error(`case "${caseName}" period must be a "YYYY-MM" string in 1900–2199`);
+  }
+  const outputs = Object.fromEntries(Object.entries(item.output ?? {}).map(([key, value]) => [key, expectedValue(value)]));
+  const collisions = [
+    ...qualifiedNameProblems(Object.keys(item.input ?? {}), "input", bareName),
+    ...qualifiedNameProblems(Object.keys(outputs), "output", localName),
+  ];
   if (collisions.length) throw new Error(collisions.join("; "));
   const inputs = { ...item.input };
-  const outputs = Object.fromEntries(Object.entries(item.output ?? {}).map(([key, value]) => [bareName(key), expectedValue(value)]));
-  const period = item.period === undefined || item.period === null ? null : String(item.period);
-  return { name: caseName, period, inputs, outputs };
+  return { name: caseName, period: period ?? null, inputs, outputs };
 }
 
-/** Extracts required expected outputs from a resolved companion-test case,
- *  rejecting missing, null or non-scalar values. */
+/** Extract expected values by qualified ID or unique bare name. Keep the
+ *  original keys for graph validation before checking API results. */
 export function expectedCaseOutputs(resolved, outputNames) {
-  const expect = {};
+  const keys = Object.keys(resolved.outputs);
+  const expect = new Map();
   const problems = [];
   for (const output of outputNames) {
-    if (!Object.hasOwn(resolved.outputs, output)) {
+    const matches = output.includes("#")
+      ? keys.filter((key) => key === output)
+      : keys.filter((key) => localName(key) === output);
+    const [key] = matches;
+    if (matches.length === 0) {
       problems.push(`case ${resolved.name} has no expected ${output}`);
-    } else if (!isValidExpectedScalar(resolved.outputs[output])) {
-      problems.push(`case ${resolved.name} has invalid expected value ${JSON.stringify(resolved.outputs[output])} for ${output}`);
+    } else if (matches.length > 1) {
+      problems.push(`case ${resolved.name} has ambiguous output ${output}: ${matches.join(", ")}`);
+    } else if (!isValidExpectedScalar(resolved.outputs[key])) {
+      problems.push(`case ${resolved.name} has invalid expected value ${JSON.stringify(resolved.outputs[key])} for ${output}`);
     } else {
-      expect[output] = resolved.outputs[output];
+      expect.set(key, resolved.outputs[key]);
     }
   }
-  return { expect, problems };
+  return { expect: Object.fromEntries(expect), problems };
 }
 
 /** The qualified input IDs that feed a rule in a compose graph, through every
@@ -514,7 +530,7 @@ export function feedingInputs(graph, ruleLegalId) {
     for (const dep of rule.ruleDeps ?? []) visit(dep);
   };
   visit(ruleLegalId);
-  const collisions = qualifiedInputProblems(inputIds);
+  const collisions = qualifiedNameProblems(inputIds, "input", bareName);
   if (collisions.length) throw new Error(collisions.join("; "));
   const byId = new Map();
   const byName = new Map();
@@ -537,12 +553,17 @@ export function feedingInputs(graph, ruleLegalId) {
   return { byId, byName };
 }
 
-/** Legacy bare keys resolve only through the graph's exact control names.
- *  A qualified key always has to match the entire graph ID. */
+/** Bare keys resolve through the graph's exact control names. Qualified keys
+ *  match the module and local symbol, with the optional input. prefix. */
 export function graphInputId(key, feeding) {
   if (typeof key !== "string") return undefined;
-  if (key.includes("#")) return feeding.byId.has(key) ? key : undefined;
-  return feeding.byName.get(key);
+  const split = key.lastIndexOf("#");
+  if (split < 0) return feeding.byName.get(key);
+  if (feeding.byId.has(key)) return key;
+  const local = key.slice(split + 1);
+  const name = bareName(key);
+  const alternate = key.slice(0, split + 1) + (local === name ? `input.${name}` : name);
+  return feeding.byId.has(alternate) && bareName(alternate) === name ? alternate : undefined;
 }
 
 /**

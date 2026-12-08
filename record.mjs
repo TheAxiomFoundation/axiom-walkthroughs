@@ -217,9 +217,14 @@ async function preflight() {
         try {
           const resolved = caseFor(rule.key, step.arg.case);
           lib.caseFacts(resolved, rule.feeding);
-          const extracted = lib.expectedCaseOutputs(resolved, [rule.rule, ...(step.arg.outputs ?? [])]);
+          const extracted = lib.expectedCaseOutputs(resolved, [rule.legalId, ...(step.arg.outputs ?? [])]);
           for (const problem of extracted.problems) fail(`${where}: ${problem}`);
-          expect = extracted.expect;
+          expect = Object.create(null);
+          for (const [key, value] of Object.entries(extracted.expect)) {
+            const name = key.includes("#") ? rule.graph?.rules?.find((item) => item.legalId === key)?.name : key;
+            if (name === undefined) fail(`${where}: ${key} is not a rule in ${rule.key}'s graph`);
+            else expect[name] = value;
+          }
         } catch (err) {
           fail(`${where}: ${err.message}`);
           expect = {};

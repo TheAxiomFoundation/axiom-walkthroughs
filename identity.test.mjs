@@ -45,6 +45,20 @@ it("matches literal companion IDs before projecting them to control names", () =
   expect(caseFacts(resolved, feeding)).toEqual({ facts: { shared_fact: true }, dropped: [unusedId] });
 });
 
+it.each([
+  { kind: "structured", period: { period_kind: "custom", name: "day", start: "2027-01-15", end: "2027-01-15" } },
+  { kind: "malformed", period: "2027-13" },
+  { kind: "numeric", period: 202701 },
+])("rejects a $kind companion period with a message naming the case", ({ period }) => {
+  const cases = [{ name: "period_example", period }];
+  expect(() => resolveCase(cases, "period_example")).toThrow(/case ["']?period_example["']?.*period.*YYYY-MM/);
+});
+
+it("preserves a valid companion month", () => {
+  const period = "2027-01";
+  expect(resolveCase([{ name: "period_example", period }], "period_example").period).toBe(period);
+});
+
 it("rejects a qualified and a bare companion key for the same graph input", () => {
   const feeding = feedingInputs(graph, ruleId);
   const resolved = resolveCase([{ name: "example", input: { [nestedId]: false, shared_fact: true } }], "example");

@@ -5,6 +5,7 @@ import path from "node:path";
 import yaml from "js-yaml";
 import { expect, it, vi } from "vitest";
 import { matchSelectOption, SELECTORS } from "./lib.mjs";
+import { isPassingVideoTake } from "./take.mjs";
 
 const file = "us:example";
 const rule = "example_rule";
@@ -26,13 +27,14 @@ const defaultSteps = [
 async function recordFixture({
   fault = null, video = false, defaultValue = false,
   steps = defaultSteps, controls = [fact], companion = null, overflow = false,
+  compose = false, companionOutput = null,
   captions = Object.fromEntries(steps.filter((step) => step.caption).map((step) => [step.caption, "A caption"])),
   pageEvaluate = () => undefined, onWait = () => {},
 } = {}) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-record-"));
   const scenario = path.join(scratch, "example.yaml");
   const out = path.join(scratch, "out");
-  const inputs = controls.map((name) => ({ legalId: `${file}#input.${name}`, name }));
+  const inputs = controls.map((name) => ({ legalId: `${file}#${compose ? name : `input.${name}`}`, name }));
   const graph = {
     rules: [{ legalId, name: rule, inputDeps: inputs.map((input) => input.legalId) }],
     inputs,
@@ -54,10 +56,14 @@ async function recordFixture({
         const wrongQualification = recording && fault === (overflowRequest ? "wrong overflow facts" : "wrong primary facts");
         const facts = Object.fromEntries(inputs.flatMap(({ name, legalId: id }) => {
           const value = values.get(name);
-          return value === "" ? [] : [[wrongQualification && name === fact ? wrongInputId : id, value === "true"]];
+          const key = wrongQualification && name === fact ? wrongInputId : compose ? name : id;
+          return value === "" ? [] : [[key, value === "true"]];
         }));
-        const applied = Object.keys(facts).map((key) =>
-          recording && !overflowRequest && fault === "wrong applied fact" && key === inputId ? wrongInputId : key);
+        const applied = Object.keys(facts);
+        if (recording && !overflowRequest && fault === "wrong applied fact") {
+          const index = applied.indexOf(compose ? fact : inputId);
+          if (index >= 0) applied[index] = wrongInputId;
+        }
         const variables = overflowRequest ? [overflowRule] : [rule, "trace"];
         const outputs = overflowRequest ? { [overflowRule]: true } : { [rule]: true };
         const body = { root: file, variables, facts, period };
@@ -144,10 +150,11 @@ async function recordFixture({
       config.rules = { r: { file, rule } };
     } else {
       const tests = yaml.load(fs.readFileSync(caseFixture, "utf8"));
+      const demo = tests.cases.find((item) => item.name === "demo");
       if (companion === "wrong input") {
-        const demo = tests.cases.find((item) => item.name === "demo");
         demo.input = { [wrongInputId]: demo.input[inputId] };
       }
+      if (companionOutput !== null) demo.output = companionOutput;
       fs.writeFileSync(path.join(scratch, config.rules.r.tests.local), yaml.dump(tests));
     }
     fs.writeFileSync(scenario, yaml.dump(config));
@@ -163,13 +170,59 @@ async function recordFixture({
     const files = fs.readdirSync(out);
     const published = files.includes("run-log.json");
     const logFile = ["run-log.json", "failed-run-log.json", "stills-log.json"].find((name) => files.includes(name));
-    return { exitCode: process.exitCode, published, logFile, log: JSON.parse(fs.readFileSync(path.join(out, logFile), "utf8")) };
+    const passingVideo = isPassingVideoTake(out);
+    return { exitCode: process.exitCode, published, passingVideo, logFile, log: JSON.parse(fs.readFileSync(path.join(out, logFile), "utf8")) };
   } finally {
     vi.doUnmock("playwright");
     process.argv = oldArgv;
     process.exitCode = oldExit;
     globalThis.fetch = oldFetch;
     fs.rmSync(scratch, { recursive: true, force: true });
+  }
+}
+
+async function recordVideoFixture(options) {
+  let now = 1_800_000_000_000, t0;
+  const frames = [{ file: "initial.jpg", t: 0, sha256: "initial" }];
+  const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+  vi.doMock("./take.mjs", async (original) => ({
+    ...await original(),
+    startCapture: async (_cdp, options) => {
+      t0 = options.t0;
+      return { frames, async stop() {} };
+    },
+  }));
+  vi.doMock("node:child_process", () => ({
+    execFileSync(command, args) {
+      if (command === "ffprobe") return Buffer.from("10");
+      if (command === "ffmpeg" && args.includes("concat")) {
+        fs.writeFileSync(args.at(-1), "synthetic video");
+        return Buffer.alloc(0);
+      }
+      if (command === "ffmpeg" && args.includes("rawvideo")) {
+        const height = Number(/scale=160:(\d+)/.exec(args[args.indexOf("-vf") + 1])[1]);
+        return Buffer.alloc(3 * 160 * height * 3);
+      }
+      throw new Error(`unexpected encoder command: ${command} ${args.join(" ")}`);
+    },
+  }));
+  try {
+    return await recordFixture({
+      ...options,
+      video: true,
+      onWait(ms) { now += ms; },
+      pageEvaluate(fn) {
+        if (fn.toString().includes("requestAnimationFrame(() => requestAnimationFrame")) {
+          now += 10;
+          const id = `paint-${frames.length}`;
+          frames.push({ file: `${id}.jpg`, t: (now - t0) / 1000, sha256: id });
+        }
+      },
+    });
+  } finally {
+    vi.doUnmock("node:child_process");
+    vi.doUnmock("./take.mjs");
+    clock.mockRestore();
   }
 }
 
@@ -214,6 +267,60 @@ it("accepts the matching companion case and rejects the wrong companion input", 
   expect(wrong).toMatchObject({ exitCode: 1, published: false, logFile: "failed-run-log.json" });
   expect(wrong.log.calculate).toEqual([]);
   expect(wrong.log.failures).toEqual(expect.arrayContaining([expect.stringContaining(wrongInputId)]));
+});
+
+it.each([
+  ["set_case", { set_case: "demo" }, { run: { expect: { [rule]: true } } }],
+  ["run.case", { set: { [fact]: true } }, { run: { case: "demo" } }],
+])("matches qualified companion inputs on a compose graph for %s", async (_action, set, run) => {
+  const steps = [{ open: "r" }, { tab: "Run" }, set, run];
+  const correct = await recordFixture({ steps, compose: true, companion: "matching input" });
+  expect(correct).toMatchObject({ exitCode: 0, published: false, logFile: "stills-log.json" });
+  expect(correct.log.failures).toEqual([]);
+  expect(correct.log.runs[0]).toMatchObject({ ok: true, sent: { [fact]: true }, applied: [fact] });
+
+  const wrong = await recordFixture({ steps, compose: true, companion: "wrong input" });
+  expect(wrong).toMatchObject({ exitCode: 1, published: false, logFile: "failed-run-log.json" });
+  expect(wrong.log.calculate).toEqual([]);
+  expect(wrong.log.failures).toEqual(expect.arrayContaining([expect.stringContaining(wrongInputId)]));
+});
+
+const runCaseSteps = [...defaultSteps.slice(0, -1), { run: { case: "demo" } }];
+const otherRuleId = `us:other#${rule}`;
+
+it("publishes a passing video when the companion output belongs to the open rule", async () => {
+  const result = await recordVideoFixture({ steps: runCaseSteps, companion: "matching input" });
+  expect(result).toMatchObject({ exitCode: 0, published: true, passingVideo: true, logFile: "run-log.json" });
+});
+
+it.each([
+  ["O1 wrong module only", { [otherRuleId]: "holds" }, `no expected ${legalId}`],
+  ["O2 open rule first", { [legalId]: "not_holds", [otherRuleId]: "holds" }, `ambiguous output ${rule}`],
+  ["O3 open rule last", { [otherRuleId]: "holds", [legalId]: "not_holds" }, `ambiguous output ${rule}`],
+])("refuses a passing video for conflicting companion output identity (%s)", async (_case, companionOutput, diagnostic) => {
+  const result = await recordVideoFixture({ steps: runCaseSteps, companion: "matching input", companionOutput });
+  expect(result).toMatchObject({ exitCode: 1, published: false, passingVideo: false, logFile: "failed-run-log.json" });
+  expect(result.log.failures).toEqual(expect.arrayContaining([expect.stringContaining(diagnostic)]));
+  expect(result.log.calculate).toEqual([]);
+});
+
+it("uses a qualified companion output only when its rule is in the graph", async () => {
+  const runWithOutput = (output) => [...defaultSteps.slice(0, -1), { run: { case: "demo", outputs: [output] } }];
+  const matchingOutput = `${file}#${overflowRule}`;
+  const correct = await recordFixture({
+    overflow: true, steps: runWithOutput(matchingOutput), companion: "matching input",
+    companionOutput: { [legalId]: "holds", [matchingOutput]: "holds" },
+  });
+  expect(correct).toMatchObject({ exitCode: 0, published: false, logFile: "stills-log.json" });
+  expect(correct.log.runs[0].checks).toContainEqual({ output: overflowRule, expected: true, api: true, ok: true });
+
+  const wrongOutput = `us:other#${overflowRule}`;
+  const wrong = await recordFixture({
+    overflow: true, steps: runWithOutput(wrongOutput), companion: "matching input",
+    companionOutput: { [legalId]: "holds", [wrongOutput]: "holds" },
+  });
+  expect(wrong).toMatchObject({ exitCode: 1, published: false, logFile: "failed-run-log.json" });
+  expect(wrong.log.failures).toEqual(expect.arrayContaining([expect.stringContaining(wrongOutput)]));
 });
 
 it("rejects matching wrong-module sent and applied IDs in the primary calculation", async () => {

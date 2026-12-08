@@ -194,6 +194,16 @@ it("does not publish if an expected still is absent from the manifest", async ()
   expect(readLog(logFile).failures).toEqual([expect.stringContaining("expected stills")]);
 });
 
+it("rejects a passing video log relabeled as stills or check", async () => {
+  const log = await publish();
+  expect(isPassingVideoTake(out)).toBe(true);
+
+  for (const mode of ["stills", "check"]) {
+    fs.writeFileSync(path.join(out, canonical), JSON.stringify({ ...log, mode }));
+    expect.soft(isPassingVideoTake(out), mode).toBe(false);
+  }
+});
+
 it.each([
   { check: true, mode: "check", filename: "check-log.json" },
   { check: false, mode: "stills", filename: "stills-log.json" },

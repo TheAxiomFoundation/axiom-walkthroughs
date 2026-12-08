@@ -198,7 +198,7 @@ describe("explicit synthetic scenario fixture", () => {
     const cases = yaml.load(fs.readFileSync(companion, "utf8"));
     expect(resolveCase(cases, "demo")).toMatchObject({
       inputs: { "us:example#input.example_fact": true },
-      outputs: { example_rule: true },
+      outputs: { "us:example#example_rule": true },
     });
   });
 });
@@ -355,7 +355,7 @@ describe("companion-test cases", () => {
         "us:example/nested#input.example_count": 0,
         unrelated_input: false,
       },
-      outputs: { example_rule: true, other: false, amount: 12.5, missing_val: null },
+      outputs: { "us:example/nested#example_rule": true, other: false, amount: 12.5, missing_val: null },
     });
   });
 
@@ -373,6 +373,28 @@ describe("companion-test cases", () => {
     expect(expectedCaseOutputs(resolved, ["example_rule"]).problems).toEqual([]);
     expect(expectedCaseOutputs(resolved, ["missing_val"]).problems).toEqual([expect.stringContaining("invalid expected value null")]);
     expect(expectedCaseOutputs(resolved, ["absent"]).problems).toEqual(["case demo has no expected absent"]);
+  });
+
+  it("keeps output identity for qualified and unambiguous bare selections", () => {
+    const resolved = resolveCase([{
+      name: "demo",
+      output: { "us:example#example_rule": "holds", "us:other#other_rule": "not_holds", amount: 12.5 },
+    }], "demo");
+    expect(expectedCaseOutputs(resolved, ["us:example#example_rule", "other_rule", "amount"])).toEqual({
+      expect: { "us:example#example_rule": true, "us:other#other_rule": false, amount: 12.5 },
+      problems: [],
+    });
+  });
+
+  it("refuses an output selector shared by bare and qualified case keys", () => {
+    const resolved = resolveCase([{
+      name: "demo",
+      output: { other_rule: "holds", "us:other#other_rule": "not_holds" },
+    }], "demo");
+    expect(expectedCaseOutputs(resolved, ["other_rule"])).toEqual({
+      expect: {},
+      problems: [expect.stringContaining("ambiguous output other_rule")],
+    });
   });
 
   it("seed only the inputs that feed the rule and reset previously set facts even under skipFalse", () => {

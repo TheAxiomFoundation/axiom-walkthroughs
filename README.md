@@ -105,13 +105,18 @@ missing glyphs and captions that do not fit are errors.
 
 ## Verification and limits
 
-- The compose graph must focus on the requested rule. Feeding input identities
-  include transitive dependencies and retain their qualified IDs (for example,
-  `us:example#input.example_fact`). Duplicate or ambiguous identities are
-  rejected. Companion inputs must match the graph before projection to display
-  names; genuinely unrelated inputs may be dropped, but a different module's
-  same-name input is rejected. Unqualified compatibility keys resolve only
-  through the unambiguous graph mapping.
+- The compose graph must focus on the requested rule. Its feeding input IDs,
+  including transitive dependencies, use `file#name` (for example,
+  `us:example#example_fact`). RuleSpec companion input keys and package graph IDs
+  use `file#input.name` (for example, `us:example#input.example_fact`). The spellings
+  match when the module and local symbol agree. Duplicate and ambiguous
+  identities are rejected. Genuinely unrelated companion inputs may be dropped.
+  Unqualified compatibility keys must identify a single graph input.
+- Companion cases must give the open rule's expected result by its qualified ID
+  (`us:example#example_rule`). Additional `outputs` selections can use a
+  qualified ID or a bare name that matches exactly one case output key. Cases
+  with the same output name qualified by different modules fail preflight in
+  either key order. When present, a companion `period` must be a `YYYY-MM` string.
 - Each run must send exactly the answered inputs, with their verified control
   values. Both the adopted primary and overflow calculations must agree with the
   graph's qualified identities and the engine's applied list. The expected
