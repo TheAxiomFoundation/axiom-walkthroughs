@@ -114,10 +114,14 @@ missing glyphs and captions that do not fit are errors.
   `inputs`, lists both spellings of one input, gives feeding inputs from
   different modules the same name, or gives two feeding inputs the same
   normalized control name.
-- A qualified companion input key must identify a feeding input when it is in
-  the open rule's own module or shares a feeding input's name; otherwise
-  preflight fails. Other companion input keys are dropped, and `set_case` notes
-  how many. Unqualified compatibility keys must identify a single graph input.
+- A qualified companion input key that shares a feeding input's name must
+  identify that input; otherwise preflight fails. Preflight also refuses a
+  malformed key in the open rule's own module: one whose part after `#` is
+  empty, contains another `#`, or, after at most one `input.` prefix, is not a
+  plain name (letters, digits and underscores, not starting with a digit).
+  Other companion input keys, such as the inputs of sibling rules in the same
+  module, are dropped, and `set_case` notes how many. Unqualified compatibility
+  keys must identify a single graph input.
 - Companion cases must give the open rule's expected result by its qualified ID
   (`us:example#example_rule`). Additional `outputs` selections can use a
   qualified ID or a bare name that matches exactly one case output key. Cases

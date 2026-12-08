@@ -419,6 +419,63 @@ it("refuses a malformed companion input key in the open rule's module (N9)", asy
   expect(result.log.failures).toEqual(expect.arrayContaining([expect.stringContaining(`qualified case input ${nestedKey}`)]));
 });
 
+// A companion case can set every input of its module and list several
+// outputs; the open rule here reads only example_fact.
+const caseSteps = [{ open: "r" }, { tab: "Run" }, { set_case: "demo" }, { run: { case: "demo" } }];
+const siblingFacts = ["middle_fact", "downstream_fact", "extra_fact"];
+const siblingOutputs = { [`${file}#middle_rule`]: "holds", [`${file}#downstream_rule`]: "not_holds" };
+
+it.each([
+  ["three sibling rules' inputs", Object.fromEntries(siblingFacts.map((name) => [`${file}#input.${name}`, true])), []],
+  ["a sibling rule's ID", { [`${file}#middle_rule`]: true }, [{ legalId: `${file}#middle_rule`, name: "middle_rule" }]],
+])("publishes a passing video from a case that also sets %s, dropping them with a note", async (_case, extra, graphRules) => {
+  const result = await recordVideoFixture({
+    steps: caseSteps, companion: "matching input", graphRules,
+    companionInput: { [inputId]: true, ...extra },
+    companionOutput: { [legalId]: "holds", ...siblingOutputs },
+  });
+  expect(result).toMatchObject({ exitCode: 0, published: true, passingVideo: true, logFile: "run-log.json" });
+  expect(result.log.failures).toEqual([]);
+  const count = Object.keys(extra).length;
+  expect(result.log.notes).toContain(`steps[2]: case demo sets ${count} inputs that don't feed ${rule}; left unanswered`);
+  expect(result.log.runs[0].sent).toEqual({ [inputId]: true });
+  expect(result.log.runs[0].applied).toEqual([inputId]);
+  expect(result.log.runs[0].checks).toEqual([{ output: rule, expected: true, api: true, ok: true }]);
+});
+
+it("sends every module input from the same case when the open rule reads them all", async () => {
+  const controls = [fact, ...siblingFacts];
+  const ids = controls.map((name) => `${file}#input.${name}`);
+  const result = await recordFixture({
+    steps: caseSteps, companion: "matching input", controls,
+    companionInput: Object.fromEntries(ids.map((id) => [id, true])),
+    companionOutput: { [legalId]: "holds", ...siblingOutputs },
+  });
+  expect(result).toMatchObject({ exitCode: 0, published: false, logFile: "stills-log.json" });
+  expect(result.log.failures).toEqual([]);
+  expect(result.log.notes.filter((note) => note.includes("left unanswered"))).toEqual([]);
+  expect(result.log.runs[0].sent).toEqual(Object.fromEntries(ids.map((id) => [id, true])));
+  expect(result.log.runs[0].applied).toEqual(ids);
+});
+
+it.each([
+  `${file}#input.input.${fact}`,
+  `${file}#INPUT.${fact}`,
+  `${file}#`,
+  `${file}#input.${fact}#`,
+])("refuses a case whose malformed key %s is in the open rule's module", async (key) => {
+  const result = await recordFixture({
+    steps: caseSteps, companion: "matching input",
+    companionInput: { [inputId]: true, [key]: true },
+  });
+  expect(result).toMatchObject({ exitCode: 1, published: false, logFile: "failed-run-log.json" });
+  expect(result.log.calculate).toEqual([]);
+  expect(result.log.failures).toEqual(expect.arrayContaining([
+    expect.stringContaining(`steps[2]: qualified case input ${key} is in ${file}, the open rule's module`),
+    expect.stringContaining(`steps[3]: qualified case input ${key} is in ${file}, the open rule's module`),
+  ]));
+});
+
 it("rejects matching wrong-module sent and applied IDs in the primary calculation", async () => {
   const result = await recordFixture({ fault: "wrong primary facts" });
   expect(result).toMatchObject({ exitCode: 1, published: false, logFile: "failed-run-log.json" });

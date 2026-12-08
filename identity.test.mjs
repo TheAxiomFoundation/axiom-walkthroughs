@@ -138,11 +138,74 @@ it.each([
   "us:example#INPUT.example_fact",
   "us:example#",
   "us:example#input.example_fact#",
-  "us:example#input.sibling_fact",
-])("refuses the unresolved companion key %s in the open rule's module", (key) => {
+  "us:example#input.example_fact#extra_fact",
+  "us:example#input.",
+  "us:example#Input.example_fact",
+  "us:example#9example_fact",
+  "us:example#input.example-fact",
+])("refuses the malformed companion key %s in the open rule's module", (key) => {
   const feeding = feedingInputs(graph, ruleId);
   expect(() => caseFacts(caseWith({ [directId]: true, [key]: true }), feeding))
     .toThrow(`qualified case input ${key} is in us:example, the open rule's module, but does not identify a feeding input`);
+});
+
+it("drops well-formed companion keys in the open rule's module that feed only sibling rules", () => {
+  const feeding = feedingInputs(graph, ruleId);
+  const siblings = ["us:example#input.sibling_fact", "us:example#sibling_fact", "us:example#input", "us:example#_sibling_fact"];
+  const input = { [directId]: true, ...Object.fromEntries(siblings.map((key) => [key, true])) };
+  expect(caseFacts(caseWith(input), feeding)).toEqual({ facts: { example_fact: true }, dropped: siblings });
+});
+
+// A companion case can set every input of its module. In this chain,
+// upstream_rule reads one input, middle_rule adds a second, and
+// downstream_rule adds the other two.
+const upstreamRuleId = "us:example#upstream_rule";
+const middleRuleId = "us:example#middle_rule";
+const downstreamRuleId = "us:example#downstream_rule";
+const chainNames = ["upstream_fact", "middle_fact", "downstream_fact", "extra_fact"];
+const chainKeys = chainNames.map((name) => `us:example#input.${name}`);
+const chainGraph = (spell) => {
+  const [upstreamFact, middleFact, ...downstreamFacts] = chainNames.map(spell);
+  return {
+    rules: [
+      { legalId: upstreamRuleId, name: "upstream_rule", inputDeps: [upstreamFact] },
+      { legalId: middleRuleId, name: "middle_rule", inputDeps: [middleFact], ruleDeps: [upstreamRuleId] },
+      { legalId: downstreamRuleId, name: "downstream_rule", inputDeps: downstreamFacts, ruleDeps: [middleRuleId] },
+    ],
+    inputs: chainNames.map((name) => ({ legalId: spell(name), name })),
+  };
+};
+
+it.each([
+  ["package", (name) => `us:example#input.${name}`],
+  ["compose", (name) => `us:example#${name}`],
+])("uses a case that sets every module input for the upstream and downstream rules (%s graph)", (_format, spell) => {
+  const chain = chainGraph(spell);
+  const everyInput = caseWith(Object.fromEntries(chainKeys.map((key) => [key, true])));
+  expect(caseFacts(everyInput, feedingInputs(chain, upstreamRuleId))).toEqual({
+    facts: { upstream_fact: true }, dropped: chainKeys.slice(1),
+  });
+  expect(caseFacts(everyInput, feedingInputs(chain, downstreamRuleId))).toEqual({
+    facts: { upstream_fact: true, middle_fact: true, downstream_fact: true, extra_fact: true }, dropped: [],
+  });
+});
+
+it.each([
+  ["listed in the graph", middleRuleId, chainGraph((name) => `us:example#input.${name}`)],
+  ["listed in the graph", downstreamRuleId, chainGraph((name) => `us:example#input.${name}`)],
+  ["outside the narrowed graph", middleRuleId, { rules: [chainGraph((name) => `us:example#input.${name}`).rules[0]] }],
+])("drops a sibling rule's ID used as a companion input key (%s, %s)", (_where, key, chain) => {
+  const feeding = feedingInputs(chain, upstreamRuleId);
+  const [upstreamFact] = chainKeys;
+  expect(graphInputId(key, feeding)).toBeUndefined();
+  expect(caseFacts(caseWith({ [upstreamFact]: true, [key]: true }), feeding)).toEqual({
+    facts: { upstream_fact: true }, dropped: [key],
+  });
+  // A dropped key sets nothing, and a run that sends it still fails.
+  expect(sentFactProblems(new Map([[upstreamFact, true]]), { [upstreamFact]: true, [key]: true }, [upstreamFact, key], feeding)).toEqual([
+    `${key}: the run sent a fact that does not identify a feeding input`,
+    `"${key}": the engine applied a fact that does not identify a feeding input`,
+  ]);
 });
 
 it("still drops bare keys and keys from modules outside the open rule's", () => {

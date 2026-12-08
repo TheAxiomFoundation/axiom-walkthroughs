@@ -432,6 +432,13 @@ function bareName(key) {
   return tail.startsWith("input.") ? tail.slice("input.".length) : tail;
 }
 
+/** A companion key's part after its first "#": at most one exact "input."
+ *  prefix, then a plain name. An empty part or another "#" is not plain. */
+function isPlainLocalKey(local) {
+  const name = local.startsWith("input.") ? local.slice("input.".length) : local;
+  return /^[A-Za-z_][A-Za-z0-9_]*$/.test(name);
+}
+
 // Form and result checks use bare names, which must identify one module.
 function qualifiedNameProblems(keys, kind, nameOf) {
   const problems = [];
@@ -661,7 +668,9 @@ export function matchFacts(facts, feeding, labelsByInput = new Map()) {
 }
 
 /**
- * A case's facts limited to the inputs that feed the rule. With skipFalse,
+ * A case's facts limited to the inputs that feed the rule. Other keys are
+ * dropped, except a qualified key that shares a feeding input's name, or that
+ * is in the open rule's module and is malformed, which throws. With skipFalse,
  * omit false and 0 only when they match the catalog default and no earlier
  * step on the open rule set the input.
  */
@@ -676,8 +685,10 @@ export function caseFacts(resolved, feeding, { skipFalse = false, mustReset = ne
         const bare = bareName(key);
         const conflictingId = feeding.byName.get(bare) ?? [...feeding.byId.keys()].find((inputId) => bareName(inputId) === bare);
         if (conflictingId !== undefined) throw new Error(`qualified case input ${key} does not match feeding input ${conflictingId}`);
-        // A file ID has no "#", so a key's module ends at its first "#".
-        if (feeding.module != null && key.slice(0, key.indexOf("#")) === feeding.module) {
+        // A file ID has no "#", so a key's module ends at its first "#". A
+        // well-formed key there can feed a sibling rule and is dropped below.
+        const split = key.indexOf("#");
+        if (feeding.module != null && key.slice(0, split) === feeding.module && !isPlainLocalKey(key.slice(split + 1))) {
           throw new Error(`qualified case input ${key} is in ${feeding.module}, the open rule's module, but does not identify a feeding input`);
         }
       }
