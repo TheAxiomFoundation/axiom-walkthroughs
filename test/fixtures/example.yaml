@@ -1,0 +1,21 @@
+name: example
+
+rules:
+  r:
+    file: us:example
+    rule: example_rule
+    tests:
+      local: example.test.yaml
+
+captions:
+  title: Open the example rule
+  result: The example rule returns True
+
+steps:
+  - open: r
+    caption: title
+  - tab: Run
+  - set_case: demo
+  - run:
+      case: demo
+    caption: result
