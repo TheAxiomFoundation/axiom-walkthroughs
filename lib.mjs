@@ -1,7 +1,8 @@
-// Pure logic for the walkthrough recorder (record.mjs): scenario checks,
-// test-case seeding, caption layout and timing, and result checks. Nothing
-// here touches a browser, a file or the network, so vitest covers it
-// (lib.test.ts).
+// Helpers for the walkthrough recorder (record.mjs): scenario checks,
+// test-case seeding, caption layout and timing, and result checks.
+
+import fs from "node:fs";
+import path from "node:path";
 
 export const DEFAULTS = Object.freeze({
   base: "https://axiom.org",
@@ -119,6 +120,39 @@ const isPositiveInt = (value) => Number.isInteger(value) && value >= 1;
 const isNonNegInt = (value) => Number.isInteger(value) && value >= 0;
 // Matches axiom.org's RUN_PERIOD_RE (src/lib/axiom/runtime/run-period.ts).
 const MONTH = /^(19|20|21)\d{2}-(0[1-9]|1[0-2])$/;
+
+function isInsideDirectory(directory, file) {
+  const relative = path.relative(directory, file);
+  return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+/** Resolve a regular input file against its allowed root, following symlinks
+ * and resolving parent segments in the same order as the filesystem. */
+export function resolveScenarioInput(root, file, relativeTo = root) {
+  if (!fs.lstatSync(root).isDirectory()) throw new Error(`scenario input root must be a directory: ${root}`);
+  const directory = fs.realpathSync(root);
+  const requested = path.isAbsolute(file) ? file : `${relativeTo}${path.sep}${file}`;
+  const canonical = fs.realpathSync.native(requested);
+  if (!isInsideDirectory(directory, canonical) || !fs.statSync(canonical).isFile()) {
+    throw new Error(`scenario input must be a file inside ${directory}: ${file}`);
+  }
+  return canonical;
+}
+
+/** An external CLI scenario can load fixtures within its own directory. */
+export function resolveRecorderScenario(repo, requested) {
+  const scenarios = path.join(repo, "scenarios");
+  const absolute = path.resolve(requested);
+  const root = isInsideDirectory(scenarios, absolute) ? scenarios : fs.realpathSync(path.dirname(absolute));
+  return { root, file: resolveScenarioInput(root, requested, process.cwd()) };
+}
+
+/** Warm each distinct rule in open order and generate filenames independently
+ * of its scenario-defined alias. */
+export function warmupRules(steps) {
+  const opened = [...new Set(steps.filter((step) => step.kind === "open").map((step) => step.arg))];
+  return opened.map((key, index) => ({ key, errorScreenshot: `warmup-${index + 1}-error.png` }));
+}
 
 export function isValidOrigin(value) {
   if (typeof value !== "string") return false;
@@ -531,17 +565,16 @@ export function matchFacts(facts, feeding, labelsByInput = new Map()) {
 }
 
 /**
- * A case's facts limited to the inputs that feed the rule; with skipFalse,
- * false and 0 answers are left for the engine's defaults UNLESS that input was
- * already set earlier on the open rule (listed in mustReset), in which case it
- * is kept so the previous answer is cleared rather than resent.
+ * A case's facts limited to the inputs that feed the rule. With skipFalse,
+ * omit false and 0 only when they match the catalog default and no earlier
+ * step on the open rule set the input.
  */
-export function caseFacts(resolved, feeding, { skipFalse = false, mustReset = new Set() } = {}) {
+export function caseFacts(resolved, feeding, { skipFalse = false, mustReset = new Set(), inputDefaults = new Map() } = {}) {
   const facts = {};
   const dropped = [];
   for (const [name, value] of Object.entries(resolved.inputs)) {
     if (!feeding.has(name)) { dropped.push(name); continue; }
-    if (skipFalse && (value === false || value === 0) && !mustReset.has(name)) continue;
+    if (skipFalse && (value === false || value === 0) && value === inputDefaults.get(name) && !mustReset.has(name)) continue;
     facts[name] = value;
   }
   return { facts, dropped };
@@ -613,6 +646,14 @@ export function valuesEqual(actual, expected) {
 export function headlineMatches(headline, ruleName, expected) {
   if (!headline || expected === undefined || expected === null) return false;
   return normalizeName(headline.label) === normalizeName(ruleName) && String(headline.value).trim() === formatValue(expected);
+}
+
+/** A matching visible result must have rendered after the adopted response bodies arrived. */
+export function freshHeadlineMatches(result, ruleName, expected, { primary, overflow }) {
+  const completed = overflow ? [primary.responseEndAt, overflow.responseEndAt] : [primary.responseEndAt];
+  return Number.isFinite(result?.renderedAt)
+    && completed.every((end) => Number.isFinite(end) && result.renderedAt >= end)
+    && headlineMatches(result.headline, ruleName, expected);
 }
 
 const isRootOnlyVariables = (variables, ruleName) =>
@@ -1280,15 +1321,20 @@ export function sampleFrames(frames, from, to, fps) {
  * sends one only when the page changes, so each holds until the next.
  * When `fps` is given, samples one entry per output frame at `from + k / fps`
  * (used with `-r <fps>` before `-f concat` in ffmpeg), avoiding image2's
- * default 25 Hz time-base quantization at higher frame rates.
+ * default 25 Hz time-base quantization at higher frame rates. The manifest
+ * goes beside the JPEGs and names them by safe, relative basenames.
  */
 export function concatList(frames, from, to, fps = null) {
   if (!(to > from)) throw new Error(`the video would end (${to}) before it starts (${from})`);
-  const quote = (file) => `'${file.replace(/'/g, "'\\''")}'`;
+  const fileEntry = (frame) => {
+    const name = path.basename(frame.file);
+    if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(name)) throw new Error(`unsafe concat frame basename: ${name}`);
+    return `file '${name}'`;
+  };
   const lines = ["ffconcat version 1.0"];
   if (fps !== null) {
     for (const frame of sampleFrames(frames, from, to, fps)) {
-      lines.push(`file ${quote(frame.file)}`);
+      lines.push(fileEntry(frame));
     }
     return `${lines.join("\n")}\n`;
   }
@@ -1300,10 +1346,10 @@ export function concatList(frames, from, to, fps = null) {
     const start = i === 0 ? from : frame.t;
     const end = i + 1 < kept.length ? kept[i + 1].t : to;
     if (end - start <= 0) return;
-    lines.push(`file ${quote(frame.file)}`, `duration ${(end - start).toFixed(6)}`);
+    lines.push(fileEntry(frame), `duration ${(end - start).toFixed(6)}`);
   });
   // The concat demuxer drops the last entry's duration unless the file repeats.
-  lines.push(`file ${quote(kept[kept.length - 1].file)}`);
+  lines.push(fileEntry(kept[kept.length - 1]));
   return `${lines.join("\n")}\n`;
 }
 
@@ -1319,26 +1365,22 @@ export function captureProblems(frames, { from, to, fps = null, checkpoints = []
   if (!frames.length) return ["the screencast captured no frames"];
   const encoded = fps !== null && to > from ? sampleFrames(frames, from, to, fps) : null;
   const inWindow = encoded ?? frames.filter((f) => f.t >= from && f.t <= to);
-  if (checkpoints.length > 0) {
-    if (frames.length < 2) {
-      problems.push(`the screencast captured only ${frames.length} frame across the take`);
-    }
-    const hashes = new Set(inWindow.map((f) => f.sha256).filter(Boolean));
-    if (inWindow.length > 0 && hashes.size === 1) {
-      problems.push("the screencast frames never changed after recording started");
-    }
-    const pool = encoded ?? frames;
-    for (const cp of checkpoints) {
-      // A checkpoint's frames must arrive before its own step ends (beforeT),
-      // so a later step's frame can never stand in for a result that was
-      // never painted.
-      const until = typeof cp.beforeT === "number" ? Math.min(cp.beforeT, to) : to;
-      const after = pool.filter((f) => f.t >= cp.afterT && f.t <= until);
-      if (!after.length) {
-        problems.push(`the screencast stalled before ${cp.label} (no ${encoded ? "encoded " : ""}frame in [${cp.afterT.toFixed(2)}, ${until.toFixed(2)}])`);
-      } else if (cp.beforeHash && after.every((f) => f.sha256 && f.sha256 === cp.beforeHash)) {
-        problems.push(`the screencast never updated visually after ${cp.label}`);
-      }
+  if (frames.length < 2) {
+    problems.push(`the screencast captured only ${frames.length} frame across the take`);
+  }
+  const hashes = new Set(inWindow.map((f) => f.sha256).filter(Boolean));
+  if (hashes.size === 1) {
+    problems.push("the screencast frames never changed after recording started");
+  }
+  const pool = encoded ?? frames;
+  for (const cp of checkpoints) {
+    // Each checkpoint must appear before its own step ends.
+    const until = typeof cp.beforeT === "number" ? Math.min(cp.beforeT, to) : to;
+    const after = pool.filter((f) => f.t >= cp.afterT && f.t <= until);
+    if (!after.length) {
+      problems.push(`the screencast stalled before ${cp.label} (no ${encoded ? "encoded " : ""}frame in [${cp.afterT.toFixed(2)}, ${until.toFixed(2)}])`);
+    } else if (cp.beforeHash && after.every((f) => f.sha256 && f.sha256 === cp.beforeHash)) {
+      problems.push(`the screencast never updated visually after ${cp.label}`);
     }
   }
   return problems;

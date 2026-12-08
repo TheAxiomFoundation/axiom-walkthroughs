@@ -19,9 +19,11 @@ workflow**, give the scenario path (and an app origin if not production), and
 download the `walkthrough-<run id>` artifact: the `.mp4`, one still per
 caption under `frames/`, and `run-log.json`.
 
-A take with any failure never replaces an MP4 already in its output folder.
-It is written beside it as `<name>.failed.mp4`, and `run-log.json`'s `video`
-entry then describes that file and names the kept one.
+A successful rerender replaces the video, the full set of caption stills, and
+the run log together. If a rerender fails, its log and any artifacts it
+produced go into a `failed-take-*/` folder under the output folder. A
+`--no-video` run against a folder that already contains a video saves its
+stills and log under `stills-*/`.
 
 A scenario kept elsewhere (a private one, say) renders from another
 repository's workflow that checks this one out at a commit, runs `bun install`
@@ -60,6 +62,7 @@ steps:
   - set:                    # form label or input name: value
       Applicable Statute Of Limitations Has Expired: true
       Debt Collector Action Concerns Consumer: true
+      Debt Collector Brings Or Threatens Legal Action To Collect Debt: true
   - run:
       expect: { legal_action_prohibited: true }
     caption: result
@@ -72,7 +75,7 @@ Steps, one action each:
 | `open: <rule key>` | Loads the rule's page. The caption band is blank while it loads. |
 | `tab: Graph \| Read \| Relationships \| Run` | Clicks a workspace tab. |
 | `set: {fact: value}` | Sets facts on the Run form: `true`/`false`, a number, or an option label. |
-| `set_case: <case name>` | Sets the facts of a case in the rule's companion `.test.yaml`. `skip_false: true` leaves false and zero answers at their defaults unless an earlier step on the open rule already set that fact. |
+| `set_case: <case name>` | Sets the facts of a case in the rule's companion `.test.yaml`. `skip_false: true` omits false and zero answers that match their catalog defaults, unless an earlier step on the open rule already set that fact. |
 | `month: "YYYY-MM"` | Sets the Month field. |
 | `run: {expect: {output: value}}` | Clicks Run scenario and checks the result. `expect` must name the open rule. |
 | `run: {case: <case name>}` | Takes the expected values from a companion-test case; `outputs: [...]` checks more than the open rule. |

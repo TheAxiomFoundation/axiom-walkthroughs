@@ -1,5 +1,8 @@
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { EventEmitter } from "node:events";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import yaml from "js-yaml";
 import { describe, expect, it } from "vitest";
@@ -27,6 +30,7 @@ import {
   fontMetrics,
   formatValue,
   frameDiff,
+  freshHeadlineMatches,
   headlineMatches,
   isRegressionScenario,
   isValidOrigin,
@@ -38,6 +42,8 @@ import {
   pickRunResult,
   rateWait,
   resolveCase,
+  resolveRecorderScenario,
+  resolveScenarioInput,
   resultRowProblems,
   revealScroll,
   rootInputsApiUrl,
@@ -52,7 +58,9 @@ import {
   textWidth,
   timelineProblems,
   valuesEqual,
+  warmupRules,
 } from "./lib.mjs";
+import { saveTake, startCapture } from "./take.mjs";
 
 // Vitest runs from the repository root. The anchor check reads the app's
 // source from a checkout of axiom.org: AXIOM_APP, else ./app. CI checks out
@@ -84,6 +92,61 @@ const problemsOf = (raw: unknown) => {
     throw err;
   }
 };
+
+describe("scenario input paths", () => {
+  it("resolves in-root files and rejects traversal or symlink escapes", () => {
+    const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-inputs-"));
+    try {
+      const repo = fs.realpathSync(scratch);
+      const scenarios = path.join(repo, "scenarios");
+      const nested = path.join(scenarios, "nested");
+      const external = path.join(repo, "scenarios-private");
+      fs.mkdirSync(nested, { recursive: true });
+      fs.mkdirSync(path.join(external, "deeper"), { recursive: true });
+      const scenario = path.join(nested, "take.yaml");
+      const fixture = path.join(scenarios, "cases.yaml");
+      const outside = path.join(external, "cases.yaml");
+      for (const file of [scenario, fixture, outside]) fs.writeFileSync(file, "");
+      fs.symlinkSync(scenario, path.join(scenarios, "alias.yaml"));
+      fs.symlinkSync(outside, path.join(scenarios, "escaped.yaml"));
+      fs.symlinkSync(path.join(external, "deeper"), path.join(scenarios, "redirect"));
+
+      expect(resolveScenarioInput(scenarios, "scenarios/alias.yaml", repo)).toBe(scenario);
+      expect(resolveRecorderScenario(repo, scenario)).toEqual({ root: scenarios, file: scenario });
+      expect(resolveScenarioInput(scenarios, "../cases.yaml", nested)).toBe(fixture);
+      expect(resolveRecorderScenario(repo, outside)).toEqual({ root: external, file: outside });
+
+      expect(() => resolveScenarioInput(scenarios, "scenarios/../scenarios-private/cases.yaml", repo)).toThrow(/inside/);
+      expect(() => resolveScenarioInput(scenarios, "../../scenarios-private/cases.yaml", nested)).toThrow(/inside/);
+      expect(() => resolveScenarioInput(scenarios, outside)).toThrow(/inside/);
+      expect(() => resolveScenarioInput(scenarios, "escaped.yaml")).toThrow(/inside/);
+      expect(() => resolveScenarioInput(scenarios, "../redirect/../cases.yaml", nested)).toThrow(/inside/);
+      expect(() => resolveRecorderScenario(repo, path.join(scenarios, "escaped.yaml"))).toThrow(/inside/);
+      expect(() => resolveScenarioInput(scenarios, "nested")).toThrow(/must be a file/);
+
+      const linkedRoot = path.join(repo, "linked-root");
+      fs.symlinkSync(external, linkedRoot);
+      expect(() => resolveScenarioInput(linkedRoot, "cases.yaml")).toThrow(/root must be a directory/);
+    } finally {
+      fs.rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+
+  it("uses a generated basename for each distinct warm-up rule in open order", () => {
+    const alias = "x/../../escape\nwith a line break";
+    const spec = base();
+    const scenario = normalizeScenario({
+      ...spec,
+      rules: { ...spec.rules, [alias]: spec.rules.r },
+      captions: {},
+      steps: [{ open: alias }, { tab: "Run" }, { open: "r" }, { open: alias }],
+    });
+    expect(warmupRules(scenario.steps)).toEqual([
+      { key: alias, errorScreenshot: "warmup-1-error.png" },
+      { key: "r", errorScreenshot: "warmup-2-error.png" },
+    ]);
+  });
+});
 
 describe("the app DOM the recorder drives", () => {
   it("has an axiom.org checkout to read in CI", () => {
@@ -306,19 +369,47 @@ describe("companion-test cases", () => {
   it("seed only the inputs that feed the rule and reset previously set facts even under skipFalse", () => {
     const resolved = resolveCase(doc, "frail");
     const feeding = new Set(["individual_has_serious_or_complex_medical_condition", "individual_years_in_recovery_from_substance_use_disorder"]);
+    const inputDefaults = new Map([["individual_years_in_recovery_from_substance_use_disorder", 0]]);
     expect(caseFacts(resolved, feeding)).toEqual({
       facts: { individual_has_serious_or_complex_medical_condition: true, individual_years_in_recovery_from_substance_use_disorder: 0 },
       dropped: ["unrelated_input"],
     });
-    expect(caseFacts(resolved, feeding, { skipFalse: true }).facts).toEqual({ individual_has_serious_or_complex_medical_condition: true });
+    expect(caseFacts(resolved, feeding, { skipFalse: true, inputDefaults }).facts).toEqual({ individual_has_serious_or_complex_medical_condition: true });
     expect(
       caseFacts(resolved, feeding, {
         skipFalse: true,
+        inputDefaults,
         mustReset: new Set(["individual_years_in_recovery_from_substance_use_disorder"]),
       }).facts,
     ).toEqual({
       individual_has_serious_or_complex_medical_condition: true,
       individual_years_in_recovery_from_substance_use_disorder: 0,
+    });
+  });
+
+  it("omits only untouched false and zero answers that match settled catalog defaults", () => {
+    const inputs = {
+      true_default: false, nonzero_default: 0, false_default: false, zero_default: 0,
+      unknown_bool: false, unknown_number: 0, reset_bool: false, reset_number: 0, explicitly_true: true,
+    };
+    const slots = [
+      { name: "true_default", dtype: "bool", default: true },
+      { name: "nonzero_default", dtype: "decimal", default: "2.5" },
+      { name: "false_default", dtype: "bool", default: false },
+      { name: "zero_default", dtype: "integer", default: "0" },
+      { name: "reset_bool", dtype: "bool", default: false },
+      { name: "reset_number", dtype: "integer", default: 0 },
+      { name: "explicitly_true", dtype: "bool", default: true },
+    ];
+    const inputDefaults = new Map(slots.map((slot) => [slot.name, settledRootDefault(slot)]));
+    const { facts } = caseFacts({ inputs }, new Set(Object.keys(inputs)), {
+      skipFalse: true,
+      inputDefaults,
+      mustReset: new Set(["reset_bool", "reset_number"]),
+    });
+    expect(facts).toEqual({
+      true_default: false, nonzero_default: 0, unknown_bool: false, unknown_number: 0,
+      reset_bool: false, reset_number: 0, explicitly_true: true,
     });
   });
 });
@@ -634,6 +725,22 @@ describe("results", () => {
     expect(headlineMatches(null, "legal_action_prohibited", true)).toBe(false);
   });
 
+  it("rejects a matching headline that did not update after the adopted calculation", () => {
+    const headline = { label: "Legal Action Prohibited", value: "True" };
+    const rule = "legal_action_prohibited";
+    const primary = { responseEndAt: 200 };
+    const overflow = { responseEndAt: 300 };
+
+    const buttonOnly = { headline, renderedAt: null, sawRunning: true };
+    expect(freshHeadlineMatches(buttonOnly, rule, true, { primary, overflow: null })).toBe(false);
+    expect(freshHeadlineMatches({ headline, renderedAt: 199 }, rule, true, { primary, overflow: null })).toBe(false);
+    expect(freshHeadlineMatches({ headline, renderedAt: 200 }, rule, true, { primary, overflow: null })).toBe(true);
+    expect(freshHeadlineMatches({ headline, renderedAt: 200 }, rule, true, { primary, overflow })).toBe(false);
+    expect(freshHeadlineMatches({ headline, renderedAt: 301 }, rule, true, { primary, overflow })).toBe(true);
+    expect(freshHeadlineMatches({ headline, renderedAt: 301 }, rule, false, { primary, overflow })).toBe(false);
+    expect(freshHeadlineMatches({ headline, renderedAt: 301 }, rule, true, { primary: { responseEndAt: null }, overflow: null })).toBe(false);
+  });
+
   it("adopt only the final primary + overflow response, never a discarded chunk probe", () => {
     // Chunk probe succeeded with secondary output `y`, then combined trace failed, then root-only fallback succeeded.
     const initialFail = { sentAt: 1, status: 500, variables: ["x", "y", "z"], outputs: null };
@@ -862,24 +969,118 @@ describe("captions", () => {
   });
 });
 
+describe("take artifacts", () => {
+  it("keeps a failed rerender together and replaces all stills on the next success", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-take-"));
+    const videoFile = "demo.mp4";
+    const run = (attempt: string, captions: string[], error?: string) => {
+      const log = { attempt, failures: [] as string[], video: { file: videoFile } };
+      return saveTake({ out, videoFile, check: false, log, fail: (message: string) => log.failures.push(message) }, async (stage) => {
+        fs.writeFileSync(path.join(stage, videoFile), attempt);
+        for (const file of captions) fs.writeFileSync(path.join(stage, "frames", file), attempt);
+        if (error) throw new Error(error);
+      });
+    };
+    const read = (dir: string, file: string) => fs.readFileSync(path.join(dir, file), "utf8");
+
+    try {
+      const accepted = await run("first", ["01-title.png", "02-result.png"]);
+      const rejected = await run("second", ["01-title.png"], "still extraction failed");
+      const failedDir = path.dirname(rejected);
+      expect(failedDir).not.toBe(out);
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8"))).toMatchObject({ attempt: "second", failures: ["recording: still extraction failed"] });
+      expect(read(failedDir, videoFile)).toBe("second");
+      expect(read(failedDir, "frames/01-title.png")).toBe("second");
+      expect(JSON.parse(fs.readFileSync(accepted, "utf8"))).toMatchObject({ attempt: "first", failures: [] });
+      expect(read(out, videoFile)).toBe("first");
+      expect(read(out, "frames/01-title.png")).toBe("first");
+      expect(read(out, "frames/02-result.png")).toBe("first");
+
+      expect(await run("third", ["01-title.png"])).toBe(accepted);
+      expect(fs.readdirSync(path.join(out, "frames"))).toEqual(["01-title.png"]);
+      expect(read(out, "frames/01-title.png")).toBe("third");
+      expect(read(out, videoFile)).toBe("third");
+      expect(JSON.parse(fs.readFileSync(accepted, "utf8"))).toMatchObject({ attempt: "third", failures: [] });
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("logs an actual recorder launch error before exiting nonzero", () => {
+    const input = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-launch-"));
+    const scenario = path.join(input, "demo.yaml");
+    const out = path.join(input, "out");
+    const fixture = { ...base(), captions: { title: "A title" }, steps: [{ open: "r", caption: "title" }] };
+    const { file, rule } = fixture.rules.r;
+    const legalId = `${file}#${rule}`;
+    const graph = { rules: [{ name: rule, legalId }], ownOutputs: [legalId], terminalOutputs: [legalId] };
+    const stub = `globalThis.fetch = async () => Response.json(${JSON.stringify({ graph, inputs: [] })});`;
+
+    try {
+      fs.writeFileSync(scenario, yaml.dump(fixture));
+      const result = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(stub)}`, "record.mjs", "--scenario", scenario, "--out", out, "--no-video"], {
+        encoding: "utf8",
+        timeout: 20_000,
+        env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: path.join(input, "missing-chromium") },
+      });
+      expect(result.error).toBeUndefined();
+      expect(result.status, result.stderr).toBe(1);
+      const log = JSON.parse(fs.readFileSync(path.join(out, "run-log.json"), "utf8"));
+      expect(log.failures).toEqual([expect.stringContaining("browserType.launch: Executable doesn't exist")]);
+    } finally {
+      fs.rmSync(input, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("logs an asynchronous frame write error and both capture teardown errors", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-capture-"));
+    const log = { failures: [] as string[] };
+    const fail = (message: string) => log.failures.push(message);
+    const cdp = Object.assign(new EventEmitter(), {
+      async send(method: string) {
+        if (method === "Page.stopScreencast") throw new Error("stop failed");
+      },
+      async detach() { throw new Error("detach failed"); },
+    });
+
+    try {
+      const file = await saveTake({ out, videoFile: "demo.mp4", check: false, log, fail }, async (stage) => {
+        const capture = await startCapture(cdp, { dir: path.join(stage, "missing"), t0: Date.now(), viewport: DEFAULTS, fail });
+        cdp.emit("Page.screencastFrame", { data: "YQ==", sessionId: 1 });
+        // The frame write can reject before the recorder ever calls stop().
+        await expect.poll(() => log.failures).toEqual([expect.stringContaining("screencast write 000000.jpg: ENOENT")]);
+        await capture.stop();
+      });
+      expect(JSON.parse(fs.readFileSync(file, "utf8")).failures).toEqual([
+        expect.stringContaining("screencast write 000000.jpg: ENOENT"),
+        "screencast stop failed: stop failed",
+        "screencast detach failed: detach failed",
+      ]);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+});
+
+
 describe("video", () => {
   const frames = [
     { file: "/out/raw/000000.jpg", t: 0.5 },
     { file: "/out/raw/000001.jpg", t: 2.0 },
-    { file: "/out/raw/it's.jpg", t: 3.0 },
+    { file: "/out/raw/000002.jpg", t: 3.0 },
     { file: "/out/raw/000003.jpg", t: 9.0 },
   ];
 
   it("play each screencast frame until the next, from the frame showing at the start", () => {
     expect(concatList(frames, 1.5, 4.0).split("\n")).toEqual([
       "ffconcat version 1.0",
-      "file '/out/raw/000000.jpg'",
+      "file '000000.jpg'",
       "duration 0.500000",
-      "file '/out/raw/000001.jpg'",
+      "file '000001.jpg'",
       "duration 1.000000",
-      "file '/out/raw/it'\\''s.jpg'",
+      "file '000002.jpg'",
       "duration 1.000000",
-      "file '/out/raw/it'\\''s.jpg'",
+      "file '000002.jpg'",
       "",
     ]);
   });
@@ -899,7 +1100,34 @@ describe("video", () => {
   });
 
   it("hold the first frame when the video starts before it", () => {
-    expect(concatList(frames, 0, 1.0)).toBe("ffconcat version 1.0\nfile '/out/raw/000000.jpg'\nduration 1.000000\nfile '/out/raw/000000.jpg'\n");
+    expect(concatList(frames, 0, 1.0)).toBe("ffconcat version 1.0\nfile '000000.jpg'\nduration 1.000000\nfile '000000.jpg'\n");
+  });
+
+  it("keeps parent-directory quotes and newlines out of the safe concat manifest", () => {
+    const raw = "/out/it's a take\nwith [punctuation]/raw";
+    const frames = [{ file: path.join(raw, "000000.jpg"), t: 0 }, { file: path.join(raw, "000001.jpg"), t: 0.04 }];
+    expect(concatList(frames, 0, 0.08, 25)).toBe("ffconcat version 1.0\nfile '000000.jpg'\nfile '000001.jpg'\n");
+    expect(() => concatList([{ file: "unsafe\nframe.jpg", t: 0 }], 0, 1, 25)).toThrow("unsafe concat frame basename");
+  });
+
+  it("requires an open-only take to encode a fresh frame after the rule loads", () => {
+    const loading = { file: "loading.jpg", t: 0, sha256: "spin" };
+    const loaded = { file: "loaded.jpg", t: 0.55, sha256: "rule" };
+    const output = { from: 0.2, to: 1.2, fps: 25 };
+    const checkpoints = [{ label: "steps[0] (rule opened)", afterT: 0.5, beforeT: 0.9, beforeHash: loading.sha256 }];
+
+    expect(captureProblems([loading], output)).toEqual([
+      expect.stringContaining("captured only 1 frame"),
+      expect.stringContaining("never changed"),
+    ]);
+    expect(captureProblems([loading, { ...loading, t: loaded.t }], { ...output, checkpoints })).toEqual([
+      expect.stringContaining("never changed"),
+      expect.stringContaining("never updated visually after steps[0]"),
+    ]);
+    expect(captureProblems([loading, { ...loaded, t: 1.0 }], { ...output, checkpoints })).toEqual([
+      expect.stringContaining("stalled before steps[0]"),
+    ]);
+    expect(captureProblems([loading, loaded], { ...output, checkpoints })).toEqual([]);
   });
 
   it("refuse an empty or backwards video and flag stalled screencasts", () => {

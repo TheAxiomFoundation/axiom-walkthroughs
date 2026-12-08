@@ -15,7 +15,7 @@ on:
   workflow_dispatch:
     inputs:
       scenario:
-        description: Scenario file, relative to the repository root
+        description: Scenario file under scenarios/, relative to the repository root
         required: true
         default: scenarios/reg-f-1006.yaml
       base:
@@ -27,6 +27,7 @@ on:
     paths:
       - record.mjs
       - lib.mjs
+      - take.mjs
       - scenarios/**
       - package.json
       - bun.lock
@@ -41,19 +42,22 @@ permissions:
 concurrency:
   group: record-production
   cancel-in-progress: false
+  queue: max
 
 jobs:
   record:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6.0.2
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
 
-      - uses: actions/setup-node@v6.4.0
+      - uses: actions/setup-node@48b55a011bda9f5d6aeb4c2d9c7362e8dae4041e # v6.4.0
         with:
           node-version: 22
 
-      - uses: oven-sh/setup-bun@v2.2.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
         with:
           bun-version: latest
 
@@ -73,34 +77,31 @@ jobs:
         run: |
           set -euo pipefail
           declare -a scenarios=()
-          if [ "${GITHUB_EVENT_NAME}" = "workflow_dispatch" ]; then
-            if [ ! -f "$SCENARIO" ]; then
-              echo "Scenario file not found: $SCENARIO" >&2
-              exit 1
-            fi
-            scenarios=("$SCENARIO")
-          else
-            list_file="$(mktemp)"
-            trap 'rm -f "$list_file"' EXIT
-            node --input-type=module -e '
-              import fs from "node:fs";
-              import path from "node:path";
-              import yaml from "js-yaml";
-              import { isRegressionScenario } from "./lib.mjs";
-              const dir = "scenarios";
-              const files = fs.readdirSync(dir).filter((f) => f.endsWith(".yaml")).sort();
-              for (const file of files) {
-                const full = path.join(dir, file);
-                const doc = yaml.load(fs.readFileSync(full, "utf8"));
-                if (isRegressionScenario(doc)) process.stdout.write(`${full}\0`);
-              }
-            ' > "$list_file"
-            while IFS= read -r -d '' file; do
-              scenarios+=("$file")
-            done < "$list_file"
-            rm -f "$list_file"
-            BASE=https://axiom.org
-          fi
+          list_file="$(mktemp)"
+          trap 'rm -f "$list_file"' EXIT
+          node --input-type=module - > "$list_file" <<'NODE'
+          import fs from "node:fs";
+          import path from "node:path";
+          import yaml from "js-yaml";
+          import { isRegressionScenario, resolveScenarioInput } from "./lib.mjs";
+          const root = path.resolve("scenarios");
+          if (!fs.lstatSync(root).isDirectory()) throw new Error(`scenario input root must be a directory: ${root}`);
+          const dispatch = process.env.GITHUB_EVENT_NAME === "workflow_dispatch";
+          const files = dispatch
+            ? [process.env.SCENARIO]
+            : fs.readdirSync(root).filter((f) => f.endsWith(".yaml")).sort().map((f) => path.join(root, f));
+          for (const file of files) {
+            const full = resolveScenarioInput(root, file, process.cwd());
+            if (dispatch || isRegressionScenario(yaml.load(fs.readFileSync(full, "utf8")))) {
+              process.stdout.write(`${full}\0`);
+            }
+          }
+          NODE
+          while IFS= read -r -d '' file; do
+            scenarios+=("$file")
+          done < "$list_file"
+          rm -f "$list_file"
+          if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then BASE=https://axiom.org; fi
           if [ "${#scenarios[@]}" -eq 0 ]; then
             echo "No scenarios selected" >&2
             exit 1
@@ -110,6 +111,9 @@ jobs:
           status=0
           for file in "${scenarios[@]}"; do
             name=$(basename "$file" .yaml)
+            case "$name" in
+              ''|.|..) echo "Invalid scenario filename: $file" >&2; exit 1 ;;
+            esac
             echo "::group::$name"
             if ! node record.mjs --scenario "$file" --base "$BASE" --out "out/$name" --rate-log "$rate_log"; then
               status=1
@@ -121,7 +125,7 @@ jobs:
       - name: Summarize
         if: always()
         run: |
-          for log in out/*/run-log.json; do
+          for log in out/*/run-log.json out/*/failed-take-*/run-log.json; do
             [ -f "$log" ] || continue
             node -e '
               const log = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
@@ -139,7 +143,7 @@ jobs:
 
       - name: Keep passing take
         if: success() && github.event_name != 'schedule'
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: walkthrough-${{ github.run_id }}
           path: out/
@@ -148,7 +152,7 @@ jobs:
 
       - name: Keep failed take diagnostics
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: failed-walkthrough-${{ github.run_id }}
           path: out/
