@@ -28,6 +28,7 @@ on:
       - record.mjs
       - lib.mjs
       - take.mjs
+      - workflow.mjs
       - scenarios/**
       - package.json
       - bun.lock
@@ -71,6 +72,7 @@ jobs:
           bunx playwright install --with-deps chromium
 
       - name: Record
+        id: record
         env:
           SCENARIO: ${{ inputs.scenario }}
           BASE: ${{ inputs.base }}
@@ -78,13 +80,14 @@ jobs:
           set -euo pipefail
           declare -a scenarios=()
           declare -a names=()
-          list_file="$(mktemp)"
+          list_file="$(mktemp "${TMPDIR:-/tmp}/walkthrough-scenarios.XXXXXXXXXX")"
           trap 'rm -f "$list_file"' EXIT
           node --input-type=module - > "$list_file" <<'NODE'
           import fs from "node:fs";
           import path from "node:path";
           import yaml from "js-yaml";
           import { isRegressionScenario, resolveScenarioInput } from "./lib.mjs";
+          import { scenarioOutputName } from "./workflow.mjs";
           const repo = process.cwd();
           const root = path.join(repo, "scenarios");
           if (!fs.lstatSync(root).isDirectory()) throw new Error(`scenario input root must be a directory: ${root}`);
@@ -95,10 +98,9 @@ jobs:
           for (const file of files) {
             const full = resolveScenarioInput(root, file, repo);
             if (dispatch || isRegressionScenario(yaml.load(fs.readFileSync(full, "utf8")))) {
-              // Escape path separators to keep each scenario in its own directory under out/.
               const requested = path.relative(repo, file);
               const relative = requested.startsWith(`scenarios${path.sep}`) ? requested : path.relative(repo, full);
-              const name = encodeURIComponent(relative.replace(/\.yaml$/, "")).replaceAll("*", "%2A");
+              const name = scenarioOutputName(relative);
               process.stdout.write(`${full}\0${name}\0`);
             }
           }
@@ -113,7 +115,7 @@ jobs:
             echo "No scenarios selected" >&2
             exit 1
           fi
-          rate_log="$(mktemp)"
+          rate_log="$(mktemp "${TMPDIR:-/tmp}/walkthrough-rate.XXXXXXXXXX")"
           trap 'rm -f "$rate_log"' EXIT
           status=0
           for index in "${!scenarios[@]}"; do
@@ -127,13 +129,28 @@ jobs:
           done
           exit "$status"
 
-      - name: Summarize
+      - name: Verify and summarize
+        id: verify
         if: always()
+        env:
+          RECORD_OUTCOME: ${{ steps.record.outcome }}
         run: |
+          set -euo pipefail
+          node --input-type=module - <<'NODE'
+          import fs from "node:fs";
+          import { verifyPublishedTakes } from "./workflow.mjs";
+          const succeeded = process.env.RECORD_OUTCOME === "success";
+          if (succeeded || fs.existsSync("out")) {
+            const files = verifyPublishedTakes("out", { requirePassing: succeeded });
+            if (succeeded && !files.length) throw new Error("No passing take was published");
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `files<<FILES\n${files.join("\n")}\nFILES\n`);
+          }
+          NODE
           for log in out/*/run-log.json out/*/failed-take-*/run-log.json; do
             [ -f "$log" ] || continue
-            node -e '
-              const log = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+            node --input-type=module - "$log" <<'NODE' >> "$GITHUB_STEP_SUMMARY"
+              import fs from "node:fs";
+              const log = JSON.parse(fs.readFileSync(process.argv[2], "utf8"));
               const status = log.failures.length === 0 ? "PASS" : `FAIL (${log.failures.length} failure${log.failures.length === 1 ? "" : "s"})`;
               const lines = [`### ${log.scenario} — ${status}`, "", "| Rule | Expected | API | Headline | Run OK |", "| --- | --- | --- | --- | --- |"];
               for (const run of log.runs) for (const check of run.checks) {
@@ -143,7 +160,7 @@ jobs:
               if (log.video) lines.push("", `Video: ${log.video.file}, ${log.video.seconds.toFixed(1)} s, ${log.video.width}x${log.video.height}`);
               for (const failure of log.failures) lines.push(`- FAIL ${failure}`);
               console.log(lines.join("\n") + "\n");
-            ' "$log" >> "$GITHUB_STEP_SUMMARY"
+          NODE
           done
 
       - name: Keep passing take
@@ -151,9 +168,9 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: walkthrough-${{ github.run_id }}
-          path: out/
+          path: ${{ steps.verify.outputs.files }}
           retention-days: 14
-          if-no-files-found: ignore
+          if-no-files-found: error
 
       - name: Keep failed take diagnostics
         if: failure()

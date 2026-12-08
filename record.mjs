@@ -25,7 +25,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as lib from "./lib.mjs";
-import { saveTake, startCapture } from "./take.mjs";
+import { failedVideoName, saveTake, startCapture } from "./take.mjs";
 
 const arg = (name, fallback) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -995,6 +995,14 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
     event(`set ${name}: shows ${after.shown}`);
   }
 
+  function latestPaintHash(before = Infinity) {
+    let latest;
+    for (const frame of capture?.frames ?? []) {
+      if (frame.t < before && (!latest || frame.t >= latest.t)) latest = frame;
+    }
+    return latest?.sha256 ?? null;
+  }
+
   async function captureCheckpoint(label, afterT, beforeHash) {
     if (!capture) return null;
     const hasNewPaint = () => capture.frames.some((f) => f.t >= afterT && f.sha256 !== beforeHash);
@@ -1140,7 +1148,7 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
     record.ok = log.failures.length === failuresBefore;
     log.runs.push(record);
     const readyAt = Math.max(calc.responseEndAt ?? calc.bodyAt, finalAdopted.overflow?.responseEndAt ?? 0);
-    const preBodyHash = capture?.frames.filter((f) => f.t < (readyAt - t0) / 1000).at(-1)?.sha256 ?? null;
+    const preBodyHash = latestPaintHash((readyAt - t0) / 1000);
     if (capture) {
       record.screencastAfterResult = await captureCheckpoint(`steps[${step.index}] (${rule.key} result)`, now(), preBodyHash);
       if (!record.screencastAfterResult) record.ok = false;
@@ -1171,7 +1179,7 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
           blank(); // a blank band while the page loads
           currentRule = scenario.rules[step.arg];
           setSoFar.clear();
-          const beforeHash = capture?.frames.at(-1)?.sha256 ?? null;
+          const beforeHash = latestPaintHash();
           await openRule(page, currentRule);
           const openedT = now();
           if (firstOpen) firstPaint = openedT;
@@ -1272,7 +1280,7 @@ function pageFrames(mp4) {
 }
 
 async function renderVideo(takeDir, rawDir, videoFile, { firstPaint, capture, captureCheckpoints }) {
-  const stagedMp4 = path.join(takeDir, videoFile);
+  const stagedMp4 = path.join(takeDir, failedVideoName(videoFile));
   try {
     const lead = Math.max(0, firstPaint - 0.3);
     for (const problem of lib.captureProblems(capture.frames, { from: lead, to: log.end, fps: V.fps, checkpoints: captureCheckpoints })) {

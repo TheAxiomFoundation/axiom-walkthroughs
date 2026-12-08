@@ -980,10 +980,43 @@ describe("take artifacts", () => {
   };
 
   const expectPublished = (out: string, videoFile: string, attempt: string) => {
-    expect(JSON.parse(fs.readFileSync(path.join(out, "run-log.json"), "utf8"))).toEqual({ attempt, failures: [], video: { file: videoFile } });
+    const files = [videoFile, "frames/01-title.png"].sort();
+    const sha256 = createHash("sha256").update(attempt).digest("hex");
+    expect(JSON.parse(fs.readFileSync(path.join(out, "run-log.json"), "utf8"))).toEqual({
+      attempt,
+      failures: [],
+      video: { file: videoFile },
+      published_files: files,
+      sha256: Object.fromEntries(files.map((name) => [name, sha256])),
+    });
     expect(fs.readdirSync(path.join(out, "frames"))).toEqual(["01-title.png"]);
     expect(fs.readFileSync(path.join(out, "frames", "01-title.png"), "utf8")).toBe(attempt);
     expect(fs.readFileSync(path.join(out, videoFile), "utf8")).toBe(attempt);
+  };
+
+  const crashPublish = (out: string, videoFile: string, point: "mp4" | "retirement") => {
+    const script = `
+      import fs from "node:fs";
+      import path from "node:path";
+      import { saveTake } from "./take.mjs";
+      const [out, videoFile, point] = process.argv.slice(1);
+      const rename = fs.renameSync;
+      fs.renameSync = (source, destination) => {
+        rename(source, destination);
+        const reached = point === "mp4"
+          ? destination === path.join(out, videoFile)
+          : source === path.join(out, ".publish-lock");
+        if (reached) process.kill(process.pid, "SIGKILL");
+      };
+      const log = { attempt: "interrupted", failures: [], video: { file: videoFile } };
+      await saveTake({ out, videoFile, check: false, log, fail: (message) => log.failures.push(message) }, async (stage) => {
+        fs.writeFileSync(path.join(stage, videoFile), log.attempt);
+        fs.writeFileSync(path.join(stage, "frames", "01-title.png"), log.attempt);
+      });
+    `;
+    const killed = spawnSync(process.execPath, ["--input-type=module", "--eval", script, out, videoFile, point], { encoding: "utf8", timeout: 5_000 });
+    expect(killed.error).toBeUndefined();
+    expect(killed.signal, killed.stderr).toBe("SIGKILL");
   };
 
   it("keeps a failed rerender together and replaces all stills on the next success", async () => {
@@ -1004,8 +1037,13 @@ describe("take artifacts", () => {
       const rejected = await run("second", ["01-title.png"], "still extraction failed");
       const failedDir = path.dirname(rejected);
       expect(failedDir).not.toBe(out);
-      expect(JSON.parse(fs.readFileSync(rejected, "utf8"))).toMatchObject({ attempt: "second", failures: ["recording: still extraction failed"] });
-      expect(read(failedDir, videoFile)).toBe("second");
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8"))).toMatchObject({
+        attempt: "second",
+        failures: ["recording: still extraction failed"],
+        video: { file: "demo.failed.mp4" },
+      });
+      expect(fs.existsSync(path.join(failedDir, videoFile))).toBe(false);
+      expect(read(failedDir, "demo.failed.mp4")).toBe("second");
       expect(read(failedDir, "frames/01-title.png")).toBe("second");
       expect(JSON.parse(fs.readFileSync(accepted, "utf8"))).toMatchObject({ attempt: "first", failures: [] });
       expect(read(out, videoFile)).toBe("first");
@@ -1028,26 +1066,10 @@ describe("take artifacts", () => {
     const lock = path.join(out, ".publish-lock");
     try {
       const accepted = await render(out, videoFile, "first");
-      const script = `
-        import fs from "node:fs";
-        import path from "node:path";
-        import { saveTake } from "./take.mjs";
-        const [out, videoFile] = process.argv.slice(1);
-        const rename = fs.renameSync;
-        fs.renameSync = (source, destination) => {
-          rename(source, destination);
-          if (destination === path.join(out, "frames")) process.kill(process.pid, "SIGKILL");
-        };
-        const log = { attempt: "interrupted", failures: [], video: { file: videoFile } };
-        await saveTake({ out, videoFile, check: false, log, fail: (message) => log.failures.push(message) }, async (stage) => {
-          fs.writeFileSync(path.join(stage, videoFile), log.attempt);
-          fs.writeFileSync(path.join(stage, "frames", "01-title.png"), log.attempt);
-        });
-      `;
-      const killed = spawnSync(process.execPath, ["--input-type=module", "--eval", script, out, videoFile], { encoding: "utf8", timeout: 5_000 });
-      expect(killed.error).toBeUndefined();
-      expect(killed.signal, killed.stderr).toBe("SIGKILL");
+      crashPublish(out, videoFile, "mp4");
       expect(fs.existsSync(lock)).toBe(true);
+      expect(fs.existsSync(accepted)).toBe(false);
+      expect(fs.readFileSync(path.join(out, videoFile), "utf8")).toBe("interrupted");
       expect(fs.readFileSync(path.join(out, "frames", "01-title.png"), "utf8")).toBe("interrupted");
 
       const rejected = await render(out, videoFile, "failed retry", "still extraction failed");
@@ -1064,6 +1086,75 @@ describe("take artifacts", () => {
     }
   });
 
+  it("cleans a retired lock if the process dies after committing the new take", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-retirement-"));
+    const videoFile = "demo.mp4";
+    try {
+      await render(out, videoFile, "first");
+      crashPublish(out, videoFile, "retirement");
+      expectPublished(out, videoFile, "interrupted");
+      const locks = () => fs.readdirSync(out, { recursive: true }).filter((name) => /(?:\.publish-lock|journal\.json|\.retired-publish-)/.test(name));
+      expect(locks()).toEqual(expect.arrayContaining([expect.stringMatching(/^\.retired-publish-/)]));
+      expect(locks().some((name) => name.includes("journal.json") || name.includes(".publish-lock"))).toBe(false);
+
+      await render(out, videoFile, "successful retry");
+      expectPublished(out, videoFile, "successful retry");
+      expect(locks()).toEqual([]);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("cleans mixed canonical artifacts left by an empty legacy publish lock", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-legacy-lock-"));
+    const videoFile = "demo.mp4";
+    const lock = path.join(out, ".publish-lock");
+    try {
+      const accepted = await render(out, videoFile, "first");
+      fs.mkdirSync(lock);
+      fs.writeFileSync(path.join(out, videoFile), "interrupted");
+      fs.writeFileSync(path.join(out, "frames", "01-title.png"), "interrupted");
+
+      const rejected = await render(out, "retry.mp4", "failed retry", "still extraction failed");
+      expect(rejected).toBe(accepted);
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8"))).toMatchObject({ attempt: "failed retry", failures: ["recording: still extraction failed"] });
+      expect(fs.existsSync(path.join(out, videoFile))).toBe(false);
+      expect(fs.existsSync(path.join(out, "retry.mp4"))).toBe(false);
+      expect(fs.existsSync(lock)).toBe(false);
+      expect(fs.readFileSync(path.join(out, "frames", "01-title.png"), "utf8")).toBe("failed retry");
+      expect(await render(out, videoFile, "successful retry")).toBe(accepted);
+      expectPublished(out, videoFile, "successful retry");
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("restores a verified legacy backup when the log had not moved yet", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-legacy-backup-"));
+    const videoFile = "demo.mp4";
+    const lock = path.join(out, ".publish-lock");
+    try {
+      const accepted = await render(out, videoFile, "first");
+      fs.mkdirSync(lock);
+      const previousStage = fs.mkdtempSync(path.join(out, ".take-"));
+      const backup = path.join(previousStage, "previous");
+      fs.mkdirSync(backup);
+      for (const name of ["frames", videoFile]) {
+        fs.renameSync(path.join(out, name), path.join(backup, name));
+      }
+      fs.mkdirSync(path.join(out, "frames"));
+      fs.writeFileSync(path.join(out, "frames", "01-title.png"), "interrupted");
+      fs.writeFileSync(path.join(out, videoFile), "interrupted");
+
+      expect(await render(out, videoFile, "failed retry", "still extraction failed")).not.toBe(accepted);
+      expectPublished(out, videoFile, "first");
+      expect(fs.existsSync(lock)).toBe(false);
+      expect(fs.existsSync(previousStage)).toBe(false);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
   it("removes the previous published video when the scenario is renamed", async () => {
     const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-renamed-"));
     try {
@@ -1075,7 +1166,26 @@ describe("take artifacts", () => {
       expect(fs.existsSync(path.join(out, "before.mp4"))).toBe(false);
       expectPublished(out, "after.mp4", "after");
       expect(fs.readFileSync(path.join(out, "unrelated.failed.mp4"), "utf8")).toBe("failed video");
-      expect(fs.readFileSync(path.join(out, "unrelated.mp4"), "utf8")).toBe("unrelated video");
+      expect(fs.existsSync(path.join(out, "unrelated.mp4"))).toBe(false);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("uses a diagnostic filename when the first encode fails before setting log.video", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-failed-first-"));
+    const log = { failures: [] as string[] };
+    const videoFile = "before.mp4";
+    try {
+      const rejected = await saveTake({ out, videoFile, check: false, log, fail: (message: string) => log.failures.push(message) }, async (stage) => {
+        fs.writeFileSync(path.join(stage, videoFile), "encoded");
+        throw new Error("ffprobe failed after encoding");
+      });
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8")).failures).toEqual(["recording: ffprobe failed after encoding"]);
+      expect(fs.readdirSync(out).filter((file) => file.endsWith(".mp4"))).toEqual(["before.failed.mp4"]);
+      expect(await render(out, "after.mp4", "renamed")).toBe(path.join(out, "run-log.json"));
+      expectPublished(out, "after.mp4", "renamed");
+      expect(fs.readdirSync(out).filter((file) => file.endsWith(".mp4")).sort()).toEqual(["after.mp4", "before.failed.mp4"]);
     } finally {
       fs.rmSync(out, { recursive: true, force: true });
     }
@@ -1225,6 +1335,41 @@ describe("video", () => {
         "the screencast stalled before steps[0] (rule opened) (no encoded frame in [3.00, 3.50])",
       ]);
       expect(capture.frames[1].t).toBe(0.5);
+      expect(fail).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("selects the 3.01 s paint for a 3.00 s checkpoint when a 0.50 s paint arrives later", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-capture-"));
+    const t0 = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(t0 + 3_030);
+    const cdp = Object.assign(new EventEmitter(), { send: vi.fn(), detach: vi.fn() });
+    cdp.send.mockResolvedValue(undefined);
+    const fail = vi.fn();
+
+    try {
+      const capture = await startCapture(cdp, { dir, t0, viewport: DEFAULTS, fail });
+      cdp.emit("Page.screencastFrame", { data: "YQ==", metadata: { timestamp: (t0 + 3_010) / 1000 }, sessionId: 1 });
+      clock.mockReturnValue(t0 + 3_050);
+      cdp.emit("Page.screencastFrame", { data: "Yg==", metadata: { timestamp: (t0 + 500) / 1000 }, sessionId: 2 });
+      cdp.emit("Page.screencastFrame", { data: "Yw==", metadata: { timestamp: (t0 + 500) / 1000 }, sessionId: 3 });
+      const arrivalOrder = [...capture.frames];
+      await capture.stop();
+
+      const [loaded, firstLoading, lastLoading] = arrivalOrder;
+      expect(capture.frames).toEqual([firstLoading, lastLoading, loaded]);
+      expect(loaded.t).toBeCloseTo(3.01);
+      const checkpoints = [{ label: "steps[0] (rule opened)", afterT: 3, beforeT: 3.5, beforeHash: lastLoading.sha256 }];
+      const output = { from: 0.5, to: 3.6, fps: 25, checkpoints };
+      expect(captureProblems(capture.frames, output)).toEqual([]);
+      expect(captureProblems(arrivalOrder, output)).toEqual([]);
+      const sampled = sampleFrames(arrivalOrder, output.from, output.to, output.fps);
+      expect(sampled[0]).toBe(lastLoading);
+      expect(sampled.find((frame) => frame.t >= checkpoints[0].afterT)).toBe(loaded);
+      expect(concatList(arrivalOrder, output.from, output.to)).toContain("file '000000.jpg'");
       expect(fail).not.toHaveBeenCalled();
     } finally {
       clock.mockRestore();

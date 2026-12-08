@@ -1293,17 +1293,24 @@ export function stillTimes(timeline, duration, { fps = null } = {}) {
   });
 }
 
+function framesInVideoWindow(frames, from, to) {
+  if (!(to > from)) throw new Error(`the video would end (${to}) before it starts (${from})`);
+  // CDP delivery can reorder paints. Stable sorting preserves arrival order for ties.
+  const ordered = frames.toSorted((a, b) => a.t - b.t);
+  let first = 0;
+  for (let i = 0; i < ordered.length; i++) if (ordered[i].t <= from) first = i;
+  const kept = ordered.slice(first).filter((frame, i) => i === 0 || frame.t < to);
+  if (!kept.length) throw new Error("the screencast sent no frames");
+  return kept;
+}
+
 /**
  * Samples screencast frames at exact output frame timestamps `from + k / fps`
  * for `k = 0 .. Math.max(1, Math.round((to - from) * fps)) - 1`, matching the
  * exact frames concatList feeds into ffmpeg.
  */
 export function sampleFrames(frames, from, to, fps) {
-  if (!(to > from)) throw new Error(`the video would end (${to}) before it starts (${from})`);
-  let first = 0;
-  for (let i = 0; i < frames.length; i++) if (frames[i].t <= from) first = i;
-  const kept = frames.slice(first).filter((frame, i) => i === 0 || frame.t < to);
-  if (!kept.length) throw new Error("the screencast sent no frames");
+  const kept = framesInVideoWindow(frames, from, to);
   const totalFrames = Math.max(1, Math.round((to - from) * fps));
   const sampled = [];
   let cursor = 0;
@@ -1317,15 +1324,14 @@ export function sampleFrames(frames, from, to, fps) {
 
 /**
  * An ffconcat list that plays the screencast's frames on the video's clock.
- * Frames are { file, t }, t in seconds on the take's clock, in order; Chrome
- * sends one only when the page changes, so each holds until the next.
+ * Frames are { file, t }, t in seconds on the take's clock. Chrome sends a
+ * frame when the page changes, so each holds until the next paint.
  * When `fps` is given, samples one entry per output frame at `from + k / fps`
  * (used with `-r <fps>` before `-f concat` in ffmpeg), avoiding image2's
  * default 25 Hz time-base quantization at higher frame rates. The manifest
  * goes beside the JPEGs and names them by safe, relative basenames.
  */
 export function concatList(frames, from, to, fps = null) {
-  if (!(to > from)) throw new Error(`the video would end (${to}) before it starts (${from})`);
   const fileEntry = (frame) => {
     const name = path.basename(frame.file);
     if (!/^[A-Za-z0-9_-][A-Za-z0-9_.-]*$/.test(name)) throw new Error(`unsafe concat frame basename: ${name}`);
@@ -1338,10 +1344,7 @@ export function concatList(frames, from, to, fps = null) {
     }
     return `${lines.join("\n")}\n`;
   }
-  let first = 0;
-  for (let i = 0; i < frames.length; i++) if (frames[i].t <= from) first = i;
-  const kept = frames.slice(first).filter((frame, i) => i === 0 || frame.t < to);
-  if (!kept.length) throw new Error("the screencast sent no frames");
+  const kept = framesInVideoWindow(frames, from, to);
   kept.forEach((frame, i) => {
     const start = i === 0 ? from : frame.t;
     const end = i + 1 < kept.length ? kept[i + 1].t : to;
