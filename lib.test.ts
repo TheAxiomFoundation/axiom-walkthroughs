@@ -970,16 +970,16 @@ describe("captions", () => {
 });
 
 describe("take artifacts", () => {
-  const render = (out: string, videoFile: string, attempt: string, error?: string) => {
+  const render = (out: string, videoFile: string, attempt: string, error?: string, stillFile = "01-title.png") => {
     const log = { attempt, failures: [] as string[], video: { file: videoFile } };
     return saveTake({ out, videoFile, check: false, log, fail: (message: string) => log.failures.push(message) }, async (stage) => {
       fs.writeFileSync(path.join(stage, videoFile), attempt);
-      fs.writeFileSync(path.join(stage, "frames", "01-title.png"), attempt);
+      fs.writeFileSync(path.join(stage, "frames", stillFile), attempt);
       if (error) throw new Error(error);
     });
   };
 
-  const expectPublished = (out: string, videoFile: string, attempt: string) => {
+  const expectPublished = (out: string, videoFile: string, attempt: string, stills = ["01-title.png"]) => {
     const files = [videoFile, "frames/01-title.png"].sort();
     const sha256 = createHash("sha256").update(attempt).digest("hex");
     expect(JSON.parse(fs.readFileSync(path.join(out, "run-log.json"), "utf8"))).toEqual({
@@ -989,17 +989,17 @@ describe("take artifacts", () => {
       published_files: files,
       sha256: Object.fromEntries(files.map((name) => [name, sha256])),
     });
-    expect(fs.readdirSync(path.join(out, "frames"))).toEqual(["01-title.png"]);
+    expect(fs.readdirSync(path.join(out, "frames")).sort()).toEqual(stills);
     expect(fs.readFileSync(path.join(out, "frames", "01-title.png"), "utf8")).toBe(attempt);
     expect(fs.readFileSync(path.join(out, videoFile), "utf8")).toBe(attempt);
   };
 
-  const crashPublish = (out: string, videoFile: string, point: "mp4" | "retirement") => {
+  const crashPublish = (out: string, videoFile: string, point: "mp4" | "retirement", stillFile = "01-title.png") => {
     const script = `
       import fs from "node:fs";
       import path from "node:path";
       import { saveTake } from "./take.mjs";
-      const [out, videoFile, point] = process.argv.slice(1);
+      const [out, videoFile, point, stillFile] = process.argv.slice(1);
       const rename = fs.renameSync;
       fs.renameSync = (source, destination) => {
         rename(source, destination);
@@ -1011,10 +1011,10 @@ describe("take artifacts", () => {
       const log = { attempt: "interrupted", failures: [], video: { file: videoFile } };
       await saveTake({ out, videoFile, check: false, log, fail: (message) => log.failures.push(message) }, async (stage) => {
         fs.writeFileSync(path.join(stage, videoFile), log.attempt);
-        fs.writeFileSync(path.join(stage, "frames", "01-title.png"), log.attempt);
+        fs.writeFileSync(path.join(stage, "frames", stillFile), log.attempt);
       });
     `;
-    const killed = spawnSync(process.execPath, ["--input-type=module", "--eval", script, out, videoFile, point], { encoding: "utf8", timeout: 5_000 });
+    const killed = spawnSync(process.execPath, ["--input-type=module", "--eval", script, out, videoFile, point, stillFile], { encoding: "utf8", timeout: 5_000 });
     expect(killed.error).toBeUndefined();
     expect(killed.signal, killed.stderr).toBe("SIGKILL");
   };
@@ -1040,10 +1040,9 @@ describe("take artifacts", () => {
       expect(JSON.parse(fs.readFileSync(rejected, "utf8"))).toMatchObject({
         attempt: "second",
         failures: ["recording: still extraction failed"],
-        video: { file: "demo.failed.mp4" },
+        video: { file: videoFile },
       });
-      expect(fs.existsSync(path.join(failedDir, videoFile))).toBe(false);
-      expect(read(failedDir, "demo.failed.mp4")).toBe("second");
+      expect(read(failedDir, videoFile)).toBe("second");
       expect(read(failedDir, "frames/01-title.png")).toBe("second");
       expect(JSON.parse(fs.readFileSync(accepted, "utf8"))).toMatchObject({ attempt: "first", failures: [] });
       expect(read(out, videoFile)).toBe("first");
@@ -1105,87 +1104,197 @@ describe("take artifacts", () => {
     }
   });
 
-  it("cleans mixed canonical artifacts left by an empty legacy publish lock", async () => {
+  it("refuses interrupted publication recovery through a replaced frames directory", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-replaced-frames-"));
+    const videoFile = "demo.mp4";
+    try {
+      await render(out, videoFile, "first");
+      crashPublish(out, videoFile, "mp4");
+      const frames = path.join(out, "frames");
+      const reference = path.join(out, "reference");
+      const still = path.join(reference, "01-title.png");
+      fs.renameSync(frames, path.join(out, "interrupted-frames"));
+      fs.mkdirSync(reference);
+      fs.writeFileSync(still, "unrelated");
+      fs.symlinkSync(reference, frames, "dir");
+
+      const rejected = await render(out, videoFile, "retry");
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8")).failures).toContain("publish take: re-record: unsupported take layout");
+      expect(fs.readFileSync(still, "utf8")).toBe("unrelated");
+      expect(fs.readlinkSync(frames)).toBe(reference);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("restores the original still name after an interrupted case-only caption rename", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-caption-rename-"));
+    const videoFile = "demo.mp4";
+    try {
+      const accepted = await render(out, videoFile, "first");
+      crashPublish(out, videoFile, "mp4", "01-Title.png");
+      expect(fs.readdirSync(path.join(out, "frames"))).toEqual(["01-Title.png"]);
+      expect(await render(out, videoFile, "failed retry", "encoding failed")).not.toBe(accepted);
+      expectPublished(out, videoFile, "first");
+
+      expect(await render(out, videoFile, "renamed", undefined, "01-Title.png")).toBe(accepted);
+      expect(fs.readdirSync(path.join(out, "frames"))).toEqual(["01-Title.png"]);
+      expect(JSON.parse(fs.readFileSync(accepted, "utf8")).published_files).toContain("frames/01-Title.png");
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses an empty legacy lock and leaves the passing take in place", async () => {
     const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-legacy-lock-"));
     const videoFile = "demo.mp4";
     const lock = path.join(out, ".publish-lock");
     try {
       const accepted = await render(out, videoFile, "first");
       fs.mkdirSync(lock);
-      fs.writeFileSync(path.join(out, videoFile), "interrupted");
-      fs.writeFileSync(path.join(out, "frames", "01-title.png"), "interrupted");
 
       const rejected = await render(out, "retry.mp4", "failed retry", "still extraction failed");
-      expect(rejected).toBe(accepted);
-      expect(JSON.parse(fs.readFileSync(rejected, "utf8"))).toMatchObject({ attempt: "failed retry", failures: ["recording: still extraction failed"] });
-      expect(fs.existsSync(path.join(out, videoFile))).toBe(false);
+      expect(rejected).not.toBe(accepted);
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8")).failures).toEqual([
+        "recording: still extraction failed",
+        "publish take: re-record: unsupported take layout",
+      ]);
       expect(fs.existsSync(path.join(out, "retry.mp4"))).toBe(false);
-      expect(fs.existsSync(lock)).toBe(false);
-      expect(fs.readFileSync(path.join(out, "frames", "01-title.png"), "utf8")).toBe("failed retry");
-      expect(await render(out, videoFile, "successful retry")).toBe(accepted);
-      expectPublished(out, videoFile, "successful retry");
+      expect(fs.readdirSync(lock)).toEqual([]);
+      expectPublished(out, videoFile, "first");
     } finally {
       fs.rmSync(out, { recursive: true, force: true });
     }
   });
 
-  it("restores a verified legacy backup when the log had not moved yet", async () => {
-    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-legacy-backup-"));
+  it("refuses a legacy lock with the accepted video at the root and accepted stills in its backup", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-split-backup-"));
     const videoFile = "demo.mp4";
     const lock = path.join(out, ".publish-lock");
     try {
       const accepted = await render(out, videoFile, "first");
+      const originalLog = fs.readFileSync(accepted, "utf8");
       fs.mkdirSync(lock);
-      const previousStage = fs.mkdtempSync(path.join(out, ".take-"));
-      const backup = path.join(previousStage, "previous");
+      const earlierStage = fs.mkdtempSync(path.join(out, ".take-"));
+      const backup = path.join(earlierStage, "previous");
       fs.mkdirSync(backup);
-      for (const name of ["frames", videoFile]) {
-        fs.renameSync(path.join(out, name), path.join(backup, name));
-      }
+      fs.renameSync(path.join(out, "frames"), path.join(backup, "frames"));
       fs.mkdirSync(path.join(out, "frames"));
       fs.writeFileSync(path.join(out, "frames", "01-title.png"), "interrupted");
-      fs.writeFileSync(path.join(out, videoFile), "interrupted");
 
-      expect(await render(out, videoFile, "failed retry", "still extraction failed")).not.toBe(accepted);
-      expectPublished(out, videoFile, "first");
-      expect(fs.existsSync(lock)).toBe(false);
-      expect(fs.existsSync(previousStage)).toBe(false);
+      const rejected = await render(out, "retry.mp4", "failed retry", "still extraction failed");
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8")).failures).toContain("publish take: re-record: unsupported take layout");
+      expect(fs.readFileSync(accepted, "utf8")).toBe(originalLog);
+      expect(fs.readFileSync(path.join(out, videoFile), "utf8")).toBe("first");
+      expect(fs.readFileSync(path.join(backup, "frames", "01-title.png"), "utf8")).toBe("first");
+      expect(fs.readFileSync(path.join(out, "frames", "01-title.png"), "utf8")).toBe("interrupted");
+      expect(fs.readdirSync(lock)).toEqual([]);
     } finally {
       fs.rmSync(out, { recursive: true, force: true });
     }
   });
 
-  it("removes the previous published video when the scenario is renamed", async () => {
+  it("replaces only logged artifacts when the scenario is renamed", async () => {
     const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-renamed-"));
+    const previousVideo = "before.failed.mp4";
+    const referenceStill = path.join(out, "frames", "reference.png");
     try {
-      const accepted = await render(out, "before.mp4", "before");
+      const accepted = await render(out, previousVideo, "before");
       fs.writeFileSync(path.join(out, "unrelated.failed.mp4"), "failed video");
-      fs.writeFileSync(path.join(out, "unrelated.mp4"), "unrelated video");
+      fs.writeFileSync(path.join(out, "reference.mp4"), "reference video");
+      fs.writeFileSync(referenceStill, "reference still");
 
       expect(await render(out, "after.mp4", "after")).toBe(accepted);
-      expect(fs.existsSync(path.join(out, "before.mp4"))).toBe(false);
-      expectPublished(out, "after.mp4", "after");
+      expect(fs.existsSync(path.join(out, previousVideo))).toBe(false);
+      expectPublished(out, "after.mp4", "after", ["01-title.png", "reference.png"]);
       expect(fs.readFileSync(path.join(out, "unrelated.failed.mp4"), "utf8")).toBe("failed video");
-      expect(fs.existsSync(path.join(out, "unrelated.mp4"))).toBe(false);
+      expect(fs.readFileSync(path.join(out, "reference.mp4"), "utf8")).toBe("reference video");
+      expect(fs.readFileSync(referenceStill, "utf8")).toBe("reference still");
     } finally {
       fs.rmSync(out, { recursive: true, force: true });
     }
   });
 
-  it("uses a diagnostic filename when the first encode fails before setting log.video", async () => {
+  it("refuses to overwrite an unlisted video at the new canonical name", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-video-collision-"));
+    try {
+      const accepted = await render(out, "before.mp4", "before");
+      fs.writeFileSync(path.join(out, "after.mp4"), "reference video");
+
+      expect(await render(out, "after.mp4", "after")).not.toBe(accepted);
+      expectPublished(out, "before.mp4", "before");
+      expect(fs.readFileSync(path.join(out, "after.mp4"), "utf8")).toBe("reference video");
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to replace a logged artifact whose contents no longer match its hash", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-take-hash-"));
+    const still = path.join(out, "frames", "01-title.png");
+    try {
+      const accepted = await render(out, "before.mp4", "before");
+      const originalLog = fs.readFileSync(accepted, "utf8");
+      fs.writeFileSync(still, "user's replacement still");
+
+      expect(await render(out, "after.mp4", "after")).not.toBe(accepted);
+      expect(fs.readFileSync(accepted, "utf8")).toBe(originalLog);
+      expect(fs.readFileSync(path.join(out, "before.mp4"), "utf8")).toBe("before");
+      expect(fs.readFileSync(still, "utf8")).toBe("user's replacement still");
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses a legacy failed first take for a scenario whose name ends in .failed", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-legacy-failed-name-"));
+    const videoFile = "before.failed.mp4";
+    const accepted = path.join(out, "run-log.json");
+    const previous = JSON.stringify({ scenario: "before.failed", failures: ["video: ffprobe failed after encoding"] });
+    try {
+      fs.writeFileSync(accepted, previous);
+      fs.writeFileSync(path.join(out, videoFile), "encoded");
+      fs.mkdirSync(path.join(out, "frames"));
+
+      const rejected = await render(out, "after.mp4", "after");
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8")).failures).toContain("publish take: re-record: unsupported take layout");
+      expect(fs.readFileSync(accepted, "utf8")).toBe(previous);
+      expect(fs.readFileSync(path.join(out, videoFile), "utf8")).toBe("encoded");
+      expect(fs.existsSync(path.join(out, "after.mp4"))).toBe(false);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("publishes a video whose valid canonical name leaves no room for a diagnostic suffix", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-long-name-"));
+    const scenario = normalizeScenario({ ...base(), name: "a".repeat(245) });
+    const videoFile = `${scenario.name}.mp4`;
+    try {
+      expect(await render(out, videoFile, "long-name take")).toBe(path.join(out, "run-log.json"));
+      expectPublished(out, videoFile, "long-name take");
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("isolates a failed first encode even when the scenario name ends in .failed", async () => {
     const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-failed-first-"));
     const log = { failures: [] as string[] };
-    const videoFile = "before.mp4";
+    const videoFile = "before.failed.mp4";
     try {
       const rejected = await saveTake({ out, videoFile, check: false, log, fail: (message: string) => log.failures.push(message) }, async (stage) => {
         fs.writeFileSync(path.join(stage, videoFile), "encoded");
         throw new Error("ffprobe failed after encoding");
       });
+      const diagnostic = path.dirname(rejected);
+      expect(path.basename(diagnostic)).toMatch(/^failed-take-/);
       expect(JSON.parse(fs.readFileSync(rejected, "utf8")).failures).toEqual(["recording: ffprobe failed after encoding"]);
-      expect(fs.readdirSync(out).filter((file) => file.endsWith(".mp4"))).toEqual(["before.failed.mp4"]);
+      expect(fs.readdirSync(out)).toEqual([path.basename(diagnostic)]);
       expect(await render(out, "after.mp4", "renamed")).toBe(path.join(out, "run-log.json"));
       expectPublished(out, "after.mp4", "renamed");
-      expect(fs.readdirSync(out).filter((file) => file.endsWith(".mp4")).sort()).toEqual(["after.mp4", "before.failed.mp4"]);
+      expect(fs.readdirSync(out).filter((file) => file.endsWith(".mp4"))).toEqual(["after.mp4"]);
+      expect(fs.readFileSync(path.join(diagnostic, videoFile), "utf8")).toBe("encoded");
     } finally {
       fs.rmSync(out, { recursive: true, force: true });
     }
@@ -1210,7 +1319,9 @@ describe("take artifacts", () => {
       });
       expect(result.error).toBeUndefined();
       expect(result.status, result.stderr).toBe(1);
-      const log = JSON.parse(fs.readFileSync(path.join(out, "run-log.json"), "utf8"));
+      const diagnostics = fs.readdirSync(out);
+      expect(diagnostics).toEqual([expect.stringMatching(/^failed-take-/)]);
+      const log = JSON.parse(fs.readFileSync(path.join(out, diagnostics[0], "run-log.json"), "utf8"));
       expect(log.failures).toEqual([expect.stringContaining("browserType.launch: Executable doesn't exist")]);
     } finally {
       fs.rmSync(input, { recursive: true, force: true });

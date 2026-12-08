@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { takeManifest } from "./take.mjs";
+import { matchesTakeManifest } from "./take.mjs";
 
 export function scenarioOutputName(relative) {
   const stem = relative.replace(/\.yaml$/, "");
@@ -23,6 +23,16 @@ function verifyPublishMarkers(dir) {
   }
 }
 
+function hasFailedTake(dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).some((entry) => {
+    if (!entry.isDirectory() || !entry.name.startsWith("failed-take-")) return false;
+    const file = path.join(dir, entry.name, "run-log.json");
+    if (!fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return false;
+    const log = JSON.parse(fs.readFileSync(file, "utf8"));
+    return Array.isArray(log?.failures) && log.failures.length > 0;
+  });
+}
+
 export function verifyPublishedTakes(out, { requirePassing = false } = {}) {
   const passing = [];
   for (const entry of fs.readdirSync(out, { withFileTypes: true })) {
@@ -31,7 +41,9 @@ export function verifyPublishedTakes(out, { requirePassing = false } = {}) {
     verifyPublishMarkers(dir);
 
     const logFile = path.join(dir, "run-log.json");
-    if (!fs.lstatSync(logFile, { throwIfNoEntry: false })?.isFile()) {
+    const logStat = fs.lstatSync(logFile, { throwIfNoEntry: false });
+    if (!logStat && !requirePassing && hasFailedTake(dir)) continue;
+    if (!logStat?.isFile()) {
       throw new Error(`missing published run log: ${logFile}`);
     }
     const log = JSON.parse(fs.readFileSync(logFile, "utf8"));
@@ -42,28 +54,18 @@ export function verifyPublishedTakes(out, { requirePassing = false } = {}) {
     }
 
     const video = log.video?.file;
-    const files = fs.readdirSync(dir);
     if (typeof video !== "string" || !/^[a-z0-9][a-z0-9._-]*\.mp4$/.test(video) ||
         !fs.lstatSync(path.join(dir, video), { throwIfNoEntry: false })?.isFile()) {
       throw new Error(`missing published video: ${logFile}`);
-    }
-    if (files.some((name) => name !== video && name.endsWith(".mp4") && !name.endsWith(".failed.mp4"))) {
-      throw new Error(`unexpected published video: ${dir}`);
     }
     if (!fs.lstatSync(path.join(dir, "frames"), { throwIfNoEntry: false })?.isDirectory()) {
       throw new Error(`missing published frames: ${dir}`);
     }
 
-    const manifest = takeManifest(dir, [video, "frames", "error.html"]);
-    const recorded = log.sha256;
-    const actual = manifest.published_files;
-    if (!Array.isArray(log.published_files) || log.published_files.length !== actual.length ||
-        !recorded || typeof recorded !== "object" || Array.isArray(recorded) || Object.keys(recorded).length !== actual.length ||
-        actual.some((file) => !log.published_files.includes(file) || recorded[file] !== manifest.sha256[file]) ||
-        (log.video.sha256 !== undefined && log.video.sha256 !== manifest.sha256[video])) {
+    if (!matchesTakeManifest(dir, log)) {
       throw new Error(`published take does not match its run log: ${dir}`);
     }
-    passing.push(logFile, ...actual.map((file) => path.join(dir, file)));
+    passing.push(logFile, ...log.published_files.toSorted().map((file) => path.join(dir, file)));
   }
   return passing;
 }

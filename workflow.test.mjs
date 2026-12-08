@@ -71,8 +71,9 @@ it("verifies the canonical take and selects only its manifested files for upload
     fs.symlinkSync(path.resolve("workflow.mjs"), path.join(repo, "workflow.mjs"));
     fs.mkdirSync(path.join(take, "frames"), { recursive: true });
     fs.mkdirSync(path.join(take, "failed-take-other"));
-    fs.writeFileSync(path.join(take, "failed-take-other", "demo.failed.failed.mp4"), "diagnostic");
-    fs.writeFileSync(path.join(take, "previous.failed.mp4"), "diagnostic");
+    fs.writeFileSync(path.join(take, "failed-take-other", video), "diagnostic");
+    fs.writeFileSync(path.join(take, "reference.mp4"), "unrelated video");
+    fs.writeFileSync(path.join(take, "frames", "reference.png"), "unrelated still");
     const contents = { [video]: "video", [frame]: "still" };
     const files = Object.keys(contents);
     const hashes = Object.fromEntries(files.map((file) => [file, createHash("sha256").update(contents[file]).digest("hex")]));
@@ -113,6 +114,9 @@ it("verifies the canonical take and selects only its manifested files for upload
     expect(() => verifyPublishedTakes(out)).toThrow("published take does not match its run log");
     fs.rmSync(log);
     expect(() => verifyPublishedTakes(out)).toThrow("missing published run log");
+    fs.writeFileSync(path.join(take, "failed-take-other", "run-log.json"), JSON.stringify({ failures: ["encode failed"] }));
+    expect(verifyPublishedTakes(out)).toEqual([]);
+    expect(() => verifyPublishedTakes(out, { requirePassing: true })).toThrow("missing published run log");
   } finally {
     fs.rmSync(repo, { recursive: true, force: true });
   }

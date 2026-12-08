@@ -25,7 +25,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as lib from "./lib.mjs";
-import { failedVideoName, saveTake, startCapture } from "./take.mjs";
+import { saveTake, startCapture } from "./take.mjs";
 
 const arg = (name, fallback) => {
   const i = process.argv.indexOf(`--${name}`);
@@ -1280,7 +1280,7 @@ function pageFrames(mp4) {
 }
 
 async function renderVideo(takeDir, rawDir, videoFile, { firstPaint, capture, captureCheckpoints }) {
-  const stagedMp4 = path.join(takeDir, failedVideoName(videoFile));
+  const stagedMp4 = path.join(takeDir, videoFile);
   try {
     const lead = Math.max(0, firstPaint - 0.3);
     for (const problem of lib.captureProblems(capture.frames, { from: lead, to: log.end, fps: V.fps, checkpoints: captureCheckpoints })) {

@@ -19,11 +19,12 @@ workflow**, give the scenario path (and an app origin if not production), and
 download the `walkthrough-<run id>` artifact: the `.mp4`, one still per
 caption under `frames/`, and `run-log.json`.
 
-A successful rerender replaces the video, the full set of caption stills, and
-the run log together. If a rerender fails, its log and any artifacts it
-produced go into a `failed-take-*/` folder under the output folder. A
-`--no-video` run against a folder that already contains a video saves its
-stills and log under `stills-*/`.
+A successful rerender replaces the previous run log and the artifacts listed
+in it after verifying their hashes. Each failed take saves its run log and
+any artifacts it produced under `failed-take-*/`. A `--no-video` run against
+a folder with a passing video saves its stills and log under `stills-*/`.
+If the recorder reports `re-record: unsupported take layout`, choose a fresh
+output folder.
 
 A scenario kept elsewhere (a private one, say) renders from another
 repository's workflow that checks this one out at a commit, runs `bun install`

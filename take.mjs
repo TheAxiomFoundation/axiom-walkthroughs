@@ -69,42 +69,64 @@ export async function startCapture(cdp, { dir, t0, viewport, fail }) {
 
 const lockOwner = /^owner-(\d+)-(\d+)-([a-z0-9]+)$/i;
 const logName = "run-log.json";
-const currentLock = "ordered-publish";
-const legacyLock = "recover-legacy";
-const exists = (file) => Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
+const currentLock = "manifest-publish";
+const stat = (file) => fs.lstatSync(file, { throwIfNoEntry: false });
+const exists = (file) => Boolean(stat(file));
 const fileHash = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
-const isVideoName = (name) => typeof name === "string" && path.basename(name) === name && name.endsWith(".mp4");
-const isArtifactName = (name) => name === logName || name === "frames" || name === "error.html" || isVideoName(name);
+const isVideoName = (name) => typeof name === "string" && /^[a-z0-9][a-z0-9._-]*\.mp4$/.test(name);
+const isStillName = (name) => typeof name === "string" && /^frames\/[A-Za-z0-9_-]+\.png$/.test(name);
+const isArtifactName = (name) => name === logName || name === "frames" || name === "error.html" || isVideoName(name) || isStillName(name);
+const unsupported = "re-record: unsupported take layout";
 
-export function failedVideoName(videoFile) {
-  return videoFile.replace(/\.mp4$/, ".failed.mp4");
-}
-
-export function takeManifest(dir, artifacts) {
-  const hashes = {};
-  const collect = (name) => {
+function takeManifest(dir, videoFile, check) {
+  const published_files = check ? [] : [
+    ...fs.readdirSync(path.join(dir, "frames")).map((name) => `frames/${name}`),
+    ...["error.html", videoFile].filter((name) => name && exists(path.join(dir, name))),
+  ].sort();
+  const sha256 = Object.fromEntries(published_files.map((name) => {
     const file = path.join(dir, name);
-    const stat = fs.lstatSync(file, { throwIfNoEntry: false });
-    if (!stat) return;
-    if (stat.isDirectory()) {
-      for (const child of fs.readdirSync(file)) collect(`${name}/${child}`);
-      return;
+    if (!isArtifactName(name) || !stat(file)?.isFile()) {
+      throw new Error(`unexpected take artifact: ${name}`);
     }
-    if (!stat.isFile()) throw new Error(`unexpected take artifact: ${name}`);
-    hashes[name] = fileHash(file);
-  };
-  for (const artifact of artifacts) collect(artifact);
-  const published_files = Object.keys(hashes).sort();
-  return { published_files, sha256: Object.fromEntries(published_files.map((name) => [name, hashes[name]])) };
+    return [name, fileHash(file)];
+  }));
+  return { published_files, sha256 };
 }
 
-function readLog(dir, name = logName) {
+export function matchesTakeManifest(dir, log) {
+  const { published_files: files, sha256: hashes, video } = log;
+  if (!Array.isArray(files) || new Set(files).size !== files.length ||
+      !hashes || typeof hashes !== "object" || Array.isArray(hashes) || Object.keys(hashes).length !== files.length ||
+      (video && (!isVideoName(video.file) || !files.includes(video.file) ||
+        (video.sha256 !== undefined && video.sha256 !== hashes[video.file])))) return false;
+  if (files.some(isStillName) && !stat(path.join(dir, "frames"))?.isDirectory()) return false;
+  return files.every((name) => {
+    if (name !== video?.file && name !== "error.html" && !isStillName(name)) return false;
+    const file = path.join(dir, name);
+    return stat(file)?.isFile() && Object.hasOwn(hashes, name) && hashes[name] === fileHash(file);
+  });
+}
+
+function readPreviousTake(out) {
+  const file = path.join(out, logName);
+  const entry = stat(file);
+  if (!entry) {
+    if (exists(path.join(out, "frames"))) throw new Error(unsupported);
+    return null;
+  }
+  if (!entry.isFile()) throw new Error(unsupported);
+  let log;
   try {
-    return JSON.parse(fs.readFileSync(path.join(dir, name), "utf8"));
+    log = JSON.parse(fs.readFileSync(file, "utf8"));
   } catch (err) {
-    if (err.code === "ENOENT" || err instanceof SyntaxError) return null;
+    if (err instanceof SyntaxError) throw new Error(unsupported);
     throw err;
   }
+  if (!Array.isArray(log?.failures) || log.failures.length || !Array.isArray(log.published_files) || !log.sha256) {
+    throw new Error(unsupported);
+  }
+  if (!matchesTakeManifest(out, log)) throw new Error("previous take does not match its run log");
+  return log;
 }
 
 function processIsAlive(pid) {
@@ -119,111 +141,44 @@ function processIsAlive(pid) {
   }
 }
 
-function recoverLegacy(out, owner) {
-  // A legacy log in out may already describe a mixed take. Invalidate it first.
-  const retiredLog = "exposed-log.tmp";
-  const exposed = path.join(owner, retiredLog);
-  const rootLog = path.join(out, logName);
-  if (exists(exposed)) fs.rmSync(rootLog, { force: true });
-  else if (exists(rootLog)) fs.renameSync(rootLog, exposed);
-  const exposedLog = readLog(owner, retiredLog);
-
-  const passingVideo = (log) => log?.failures?.length === 0 ? log.video?.file : null;
-  const takeArtifacts = (log) => ["frames", "error.html", passingVideo(log)].filter(Boolean);
-  const matchesBackup = (dir, log, requireVideoHash = false) => {
-    if (!Array.isArray(log?.failures)) return false;
-    const video = passingVideo(log);
-    const hash = log.video?.sha256 ?? log.sha256?.[video];
-    if (requireVideoHash && (!video || !hash)) return false;
-    if (video && (!isVideoName(video) || !exists(path.join(dir, video)) || !exists(path.join(dir, "frames"))
-      || (hash && fileHash(path.join(dir, video)) !== hash))) return false;
-    if (!log.published_files) return true;
-    const manifest = takeManifest(dir, takeArtifacts(log));
-    return Array.isArray(log.published_files)
-      && manifest.published_files.length === log.published_files.length
-      && manifest.published_files.every((name, index) => name === log.published_files[index] && manifest.sha256[name] === log.sha256?.[name]);
-  };
-
-  // The mkdir-based publisher backed up into its staging directory.
-  const oldStages = fs.readdirSync(out)
-    .filter((name) => /^\.take-[a-z0-9]+$/i.test(name))
-    .map((name) => path.join(out, name))
-    .filter((dir) => exists(path.join(dir, "previous")));
-  const ownedBackup = path.join(owner, "previous");
-  const candidates = [owner, ownedBackup, ...oldStages.map((dir) => path.join(dir, "previous"))];
-  const backups = candidates.filter((dir) => exists(path.join(dir, logName)));
-  let backup = backups.length === 1 ? backups[0] : null;
-  if (!backups.length) {
-    // Older swaps backed up the log last. Pair it with a verified backup when
-    // the process died after replacing frames and video but before moving the log.
-    const matching = candidates.filter((dir) => matchesBackup(dir, exposedLog, true));
-    if (matching.length === 1) {
-      [backup] = matching;
-      fs.renameSync(exposed, path.join(backup, logName));
-    }
-  }
-  const savedLog = backup && readLog(backup);
-  const complete = backup && matchesBackup(backup, savedLog);
-
-  for (const name of fs.readdirSync(out).filter(isArtifactName)) {
-    if (!name.endsWith(".failed.mp4") || name === passingVideo(exposedLog) || name === passingVideo(savedLog)) {
-      fs.rmSync(path.join(out, name), { recursive: true, force: true });
-    }
-  }
-  if (complete) {
-    // Keep the backup intact until recovery finishes so another retry can repeat it.
-    if (oldStages.includes(path.dirname(backup))) {
-      fs.renameSync(backup, ownedBackup);
-      backup = ownedBackup;
-    }
-    for (const name of takeArtifacts(savedLog)) {
-      if (exists(path.join(backup, name))) fs.cpSync(path.join(backup, name), path.join(out, name), { recursive: true });
-    }
-    const stagedLog = path.join(owner, "restored-log.tmp");
-    if (savedLog.failures.length) delete savedLog.video;
-    fs.writeFileSync(stagedLog, JSON.stringify(savedLog, null, 2));
-    fs.renameSync(stagedLog, path.join(out, logName));
-  }
-  for (const dir of oldStages) fs.rmSync(dir, { recursive: true, force: true });
-}
-
 function rollbackPublish(out, owner, stage) {
   const journal = path.join(owner, "journal.json");
-  if (!exists(journal)) {
-    if (!exists(path.join(owner, currentLock)) || exists(path.join(owner, legacyLock))) recoverLegacy(out, owner);
-    return;
-  }
+  if (!exists(journal)) return;
   const transaction = JSON.parse(fs.readFileSync(journal, "utf8"));
+  const { artifacts } = transaction;
   if (!/^\.take-[a-z0-9]+$/i.test(transaction.stage)
-    || !Array.isArray(transaction.artifacts)
-    || !transaction.artifacts.every(({ name, hadPrevious }) => isArtifactName(name) && typeof hadPrevious === "boolean")
-    || transaction.artifacts.filter(({ name }) => name === logName).length !== 1) {
+    || !Array.isArray(artifacts)
+    || !artifacts.every(({ name, previousName }) => isArtifactName(name) && (previousName === null || previousName === name ||
+      (isStillName(name) && isStillName(previousName) && name.toLowerCase() === previousName.toLowerCase())))
+    || artifacts.filter(({ name }) => name === logName).length !== 1) {
     throw new Error("invalid publish journal");
   }
   if (!exists(path.join(owner, "committed"))) {
     const backup = path.join(owner, "previous");
+    if (!stat(backup)?.isDirectory() ||
+        (artifacts.some(({ name }) => isStillName(name)) && !stat(path.join(out, "frames"))?.isDirectory()) ||
+        (artifacts.some(({ previousName }) => isStillName(previousName)) &&
+          !stat(path.join(backup, "frames"))?.isDirectory())) {
+      throw new Error(unsupported);
+    }
     const savedLog = path.join(backup, logName);
     const destinationLog = path.join(out, logName);
-    const logPrevious = transaction.artifacts.find(({ name }) => name === logName)?.hadPrevious;
+    const logPrevious = artifacts.find(({ name }) => name === logName).previousName;
     const remove = (name) => {
       const destination = path.join(out, name);
       if (!exists(destination)) return;
       if (stage) fs.renameSync(destination, path.join(stage, name));
-      else fs.rmSync(destination, { recursive: true });
+      else fs.rmSync(destination, { recursive: name === "frames" });
     };
 
-    if (!transaction.logFirst && logPrevious && !exists(savedLog) && exists(destinationLog)) {
-      // An older journal may have swapped files before moving the old log.
-      fs.renameSync(destinationLog, savedLog);
-    }
     if (exists(savedLog) || !logPrevious) remove(logName);
-    for (const { name, hadPrevious } of transaction.artifacts) {
+    for (const { name, previousName } of artifacts) {
       if (name === logName) continue;
-      const saved = path.join(backup, name);
+      const saved = previousName && path.join(backup, previousName);
       // A missing backup means this old artifact was untouched or already restored.
-      if (hadPrevious && !exists(saved)) continue;
+      if (saved && !exists(saved)) continue;
       remove(name);
-      if (hadPrevious) fs.renameSync(saved, path.join(out, name));
+      if (saved) fs.renameSync(saved, path.join(out, previousName));
     }
     if (exists(savedLog)) fs.renameSync(savedLog, destinationLog);
   }
@@ -235,8 +190,7 @@ function finishPublish(out, owner, stage) {
   try {
     const interrupted = rollbackPublish(out, owner, stage);
     if (interrupted && !stage) fs.rmSync(interrupted, { recursive: true, force: true });
-    fs.writeFileSync(path.join(owner, currentLock), "");
-    for (const name of ["journal.json", "journal.tmp", legacyLock]) fs.rmSync(path.join(owner, name), { force: true });
+    for (const name of ["journal.json", "journal.tmp"]) fs.rmSync(path.join(owner, name), { force: true });
     // Remove the whole lock from its canonical name before deleting its contents.
     fs.renameSync(path.dirname(owner), retired);
   } catch (err) {
@@ -257,17 +211,8 @@ function withPublishLock(out, stage, publish) {
   fs.writeFileSync(path.join(prepared, name, currentLock), "");
   try {
     while (true) {
-      let entries;
-      try {
-        entries = fs.readdirSync(lock);
-      } catch (err) {
-        if (err.code !== "ENOENT") throw err;
-      }
-      if (!entries?.length) {
-        // Record an empty legacy lock before replacing it with our populated lock.
-        const marker = path.join(prepared, name, legacyLock);
-        if (entries) fs.writeFileSync(marker, "");
-        else fs.rmSync(marker, { force: true });
+      const lockEntry = stat(lock);
+      if (!lockEntry) {
         try {
           fs.renameSync(prepared, lock);
           break;
@@ -276,13 +221,25 @@ function withPublishLock(out, stage, publish) {
           throw err;
         }
       }
+      if (!lockEntry.isDirectory()) throw new Error(unsupported);
+      let entries;
+      try {
+        entries = fs.readdirSync(lock);
+      } catch (err) {
+        if (err.code === "ENOENT") continue;
+        throw err;
+      }
       const [entry] = entries;
       const match = entries.length === 1 && lockOwner.exec(entry);
-      if (!match && !(entries.length === 1 && entry === "previous")) throw new Error("unrecognized publish lock");
-      if (match && processIsAlive(Number(match[1]))) throw new Error(`publish lock held by PID ${match[1]}`);
+      if (!match) throw new Error(unsupported);
+      const existingOwner = path.join(lock, entry);
+      const ownerEntry = stat(existingOwner);
+      if (!ownerEntry) continue;
+      if (!ownerEntry.isDirectory() || !stat(path.join(existingOwner, currentLock))?.isFile()) throw new Error(unsupported);
+      if (processIsAlive(Number(match[1]))) throw new Error(`publish lock held by PID ${match[1]}`);
       try {
         // Competing retries can only claim this exact abandoned owner once.
-        fs.renameSync(path.join(lock, entry), owner);
+        fs.renameSync(existingOwner, owner);
       } catch (err) {
         if (err.code === "ENOENT") continue;
         throw err;
@@ -290,14 +247,13 @@ function withPublishLock(out, stage, publish) {
       finishPublish(out, owner);
     }
     try {
-      const marker = path.join(owner, legacyLock);
-      if (exists(marker)) {
-        recoverLegacy(out, owner);
-        fs.rmSync(marker);
-      }
       for (const name of fs.readdirSync(out)) {
-        if (name.startsWith(".retired-publish-") && lockOwner.test(name.slice(".retired-publish-".length))) {
-          fs.rmSync(path.join(out, name), { recursive: true, force: true });
+        const prefix = ".retired-publish-";
+        const entry = name.slice(prefix.length);
+        const retired = path.join(out, name);
+        if (name.startsWith(prefix) && lockOwner.test(entry) && stat(retired)?.isDirectory() &&
+            stat(path.join(retired, entry))?.isDirectory() && stat(path.join(retired, entry, currentLock))?.isFile()) {
+          fs.rmSync(retired, { recursive: true, force: true });
         }
       }
       return publish(owner);
@@ -309,17 +265,33 @@ function withPublishLock(out, stage, publish) {
   }
 }
 
-function replaceArtifacts(out, stage, owner, artifacts, published) {
+function replaceArtifacts(out, stage, owner, previous, published) {
+  const files = new Map([[logName, previous ? logName : null]]);
+  for (const name of previous?.published_files ?? []) files.set(name, name);
+  for (const name of published) {
+    if (files.has(name)) continue;
+    let previousName = null;
+    if (exists(path.join(out, name))) {
+      // A case-only caption ID change can resolve to the owned still on some filesystems.
+      if (isStillName(name) && !fs.readdirSync(path.join(out, "frames")).includes(path.basename(name))) {
+        previousName = previous?.published_files.find((file) => file.toLowerCase() === name.toLowerCase());
+      }
+      if (!previousName) throw new Error(`output path is not owned by its run log: ${name}`);
+      files.delete(previousName);
+    }
+    files.set(name, previousName);
+  }
+  const plan = Array.from(files, ([name, previousName]) => ({ name, previousName }));
   const backup = path.join(owner, "previous");
   fs.mkdirSync(backup);
-  const plan = [logName, ...artifacts].map((name) => ({ name, hadPrevious: exists(path.join(out, name)) }));
+  if (plan.some(({ previousName }) => isStillName(previousName))) fs.mkdirSync(path.join(backup, "frames"));
   const journal = path.join(owner, "journal.tmp");
-  fs.writeFileSync(journal, JSON.stringify({ logFirst: true, stage: path.basename(stage), artifacts: plan }));
+  fs.writeFileSync(journal, JSON.stringify({ stage: path.basename(stage), artifacts: plan }));
   fs.renameSync(journal, path.join(owner, "journal.json"));
 
   // Invalidate the old take before changing any files referenced by its log.
-  for (const { name, hadPrevious } of plan) {
-    if (hadPrevious) fs.renameSync(path.join(out, name), path.join(backup, name));
+  for (const { previousName } of plan) {
+    if (previousName) fs.renameSync(path.join(out, previousName), path.join(backup, previousName));
   }
   for (const name of [...published, logName]) fs.renameSync(path.join(stage, name), path.join(out, name));
   fs.writeFileSync(path.join(owner, "committed"), "");
@@ -333,19 +305,6 @@ export async function saveTake({ out, videoFile, check, log, fail }, record) {
     fs.renameSync(stage, isolated);
     return path.join(isolated, logName);
   };
-  const failedVideo = videoFile && failedVideoName(videoFile);
-  const saveFailedLog = () => {
-    delete log.published_files;
-    delete log.sha256;
-    if (failedVideo) {
-      const passingPath = path.join(stage, videoFile);
-      const failedPath = path.join(stage, failedVideo);
-      if (exists(passingPath)) fs.renameSync(passingPath, failedPath);
-      if (log.video?.file === videoFile) log.video.file = failedVideo;
-    }
-    writeLog(stage);
-  };
-
   try {
     fs.mkdirSync(out, { recursive: true });
     stage = fs.mkdtempSync(path.join(out, ".take-"));
@@ -355,49 +314,46 @@ export async function saveTake({ out, videoFile, check, log, fail }, record) {
     fail(`recording: ${err?.message ?? err}`);
   }
 
-  // If stage creation itself failed, use a unique diagnostic log when the
-  // canonical log already exists. Writing still requires a writable output.
   if (!stage) {
-    const diagnostic = fs.existsSync(path.join(out, logName)) ? fs.mkdtempSync(path.join(out, "failed-take-")) : out;
+    const diagnostic = fs.mkdtempSync(path.join(out, "failed-take-"));
     writeLog(diagnostic);
     return path.join(diagnostic, logName);
   }
 
   let prefix;
   try {
-    if (!log.failures.length && videoFile) {
-      const passingPath = path.join(stage, videoFile);
-      const failedPath = path.join(stage, failedVideo);
-      if (exists(failedPath)) fs.renameSync(failedPath, passingPath);
-      if (!exists(passingPath)) fail("video: recording did not produce an MP4");
+    if (!log.failures.length && videoFile && !stat(path.join(stage, videoFile))?.isFile()) {
+      fail("video: recording did not produce an MP4");
     }
-    if (log.failures.length) saveFailedLog();
-    const stagedNames = check ? [] : ["frames", "error.html", log.failures.length ? failedVideo : videoFile].filter(Boolean);
-    const published = stagedNames.filter((name) => exists(path.join(stage, name)));
     if (!log.failures.length) {
-      Object.assign(log, takeManifest(stage, published));
+      Object.assign(log, takeManifest(stage, videoFile, check));
       writeLog(stage);
     }
     prefix = withPublishLock(out, stage, (owner) => {
-      const files = fs.readdirSync(out);
-      const previousLog = readLog(out);
-      const trackedVideo = previousLog?.failures?.length === 0 ? previousLog.video?.file : null;
-      const videos = files.filter((name) => isVideoName(name) && (!name.endsWith(".failed.mp4") || name === trackedVideo));
-      const hasVideo = videos.length > 0;
-      const hasTake = files.includes(logName) || files.includes("frames") || hasVideo;
-      if (hasTake && log.failures.length) return "failed-take-";
-      if (hasTake && check) return "check-";
-      if (hasVideo && !videoFile) return "stills-";
+      const previous = readPreviousTake(out);
+      if (log.failures.length) return "failed-take-";
+      if (previous && check) return "check-";
+      if (previous?.video && !videoFile) return "stills-";
 
-      const artifacts = check ? [] : [...new Set(["frames", "error.html", ...videos, ...published])];
-      replaceArtifacts(out, stage, owner, artifacts, published);
+      const frames = stat(path.join(out, "frames"));
+      if (frames && !frames.isDirectory()) throw new Error(unsupported);
+      // Install the directory on a first recording, then replace stills individually.
+      const addFrames = !check && !frames;
+      const published = log.published_files.filter((name) => name !== videoFile && !(addFrames && isStillName(name)));
+      if (addFrames) published.unshift("frames");
+      if (videoFile) published.push(videoFile);
+      replaceArtifacts(out, stage, owner, previous, published);
     });
   } catch (err) {
     fail(`publish take: ${err?.message ?? err}`);
-    saveFailedLog();
-    return isolate("failed-take-");
+    prefix = "failed-take-";
   }
 
+  if (log.failures.length) {
+    delete log.published_files;
+    delete log.sha256;
+    writeLog(stage);
+  }
   if (prefix) return isolate(prefix);
   fs.rmSync(stage, { recursive: true, force: true });
   return path.join(out, logName);
