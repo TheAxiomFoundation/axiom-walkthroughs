@@ -123,8 +123,10 @@ const MONTH = /^(19|20|21)\d{2}-(0[1-9]|1[0-2])$/;
 export function isValidOrigin(value) {
   if (typeof value !== "string") return false;
   // Reject raw inputs containing query, fragment, userinfo, or non-root path
-  // segments that URL normalization would collapse (e.g. http://localhost/a/.. or http://localhost?).
-  if (!/^https?:\/\/[^/?#@]+\/?$/i.test(value)) return false;
+  // segments that URL normalization would collapse (e.g. http://localhost/a/..,
+  // http://localhost\a\.. or http://localhost?). WHATWG URL parsing treats a
+  // backslash in an http(s) URL as a path separator.
+  if (!/^https?:\/\/[^/?#@\\]+\/?$/i.test(value)) return false;
   let parsed;
   try {
     parsed = new URL(value);
@@ -562,6 +564,12 @@ export function settledRootDefault(slot) {
  * - booleans and numbers match ONLY by option.value or the folded default
  *   option (never falling back to another option's label, so numeric 1 cannot
  *   silently select code 2 labelled "1" when catalog defaults are unavailable).
+ * - the folded default option (value "") matches a boolean or number by the
+ *   catalog default (defaultValue). Without it, a boolean may still match the
+ *   default's label, because the app always labels a boolean default
+ *   String(presumed); a number may not, because the app labels a numeric
+ *   default with its display label (labels[presumed]), which can read "1"
+ *   for code 2 (viewer-app.tsx, the closed-domain <select>).
  * Throws if zero or more than one option matches at the winning tier.
  */
 export function matchSelectOption(options, value, name = "field", defaultValue = undefined) {
@@ -569,7 +577,8 @@ export function matchSelectOption(options, value, name = "field", defaultValue =
   const defaultLabel = `default — ${target}`;
   const isDefaultMatch = (o) => {
     if (o.value !== "") return false;
-    if (defaultValue !== undefined && typeof value !== "string") return value === defaultValue;
+    if (typeof value !== "string" && defaultValue !== undefined) return value === defaultValue;
+    if (typeof value === "number") return false;
     return o.label === target || o.label === defaultLabel;
   };
   const byLabel = options.filter((o) => o.label === target || (o.value === "" && (o.label === target || o.label === defaultLabel)));
@@ -636,11 +645,15 @@ export function pickRunResult(exchanges, ruleName, expectedRoot = null) {
   // Separate an optional trailing overflow request BEFORE filtering by root so
   // a wrong-root overflow is preserved on `overflow` for contract checks
   // instead of silently vanishing.
-  let prefixAll = allOrdered;
+  // A wrong-root request that failed can be neither the primary nor the
+  // overflow (the recorder fails every wrong-root request on its own), so it
+  // must not stand in the overflow's place at the tail.
+  const candidates = allOrdered.filter((item) => matchesRoot(item) || item.status === 200);
+  let prefixAll = candidates;
   let overflowCandidate = null;
-  if (allOrdered.length >= 2) {
-    const tail = allOrdered[allOrdered.length - 1];
-    const prior = allOrdered.slice(0, -1);
+  if (candidates.length >= 2) {
+    const tail = candidates[candidates.length - 1];
+    const prior = candidates.slice(0, -1);
     const tailVars = Array.isArray(tail.variables) ? tail.variables : null;
     if (tailVars && tailVars.length > 0 && !tailVars.includes(ruleName)) {
       const priorVars = new Set(prior.filter(matchesRoot).flatMap((e) => (Array.isArray(e.variables) ? e.variables : [])));
@@ -1316,9 +1329,13 @@ export function captureProblems(frames, { from, to, fps = null, checkpoints = []
     }
     const pool = encoded ?? frames;
     for (const cp of checkpoints) {
-      const after = pool.filter((f) => f.t >= cp.afterT && f.t <= to);
+      // A checkpoint's frames must arrive before its own step ends (beforeT),
+      // so a later step's frame can never stand in for a result that was
+      // never painted.
+      const until = typeof cp.beforeT === "number" ? Math.min(cp.beforeT, to) : to;
+      const after = pool.filter((f) => f.t >= cp.afterT && f.t <= until);
       if (!after.length) {
-        problems.push(`the screencast stalled before ${cp.label} (no ${encoded ? "encoded " : ""}frame in [${cp.afterT.toFixed(2)}, ${to.toFixed(2)}])`);
+        problems.push(`the screencast stalled before ${cp.label} (no ${encoded ? "encoded " : ""}frame in [${cp.afterT.toFixed(2)}, ${until.toFixed(2)}])`);
       } else if (cp.beforeHash && after.every((f) => f.sha256 && f.sha256 === cp.beforeHash)) {
         problems.push(`the screencast never updated visually after ${cp.label}`);
       }

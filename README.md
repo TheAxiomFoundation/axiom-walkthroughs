@@ -19,6 +19,10 @@ workflow**, give the scenario path (and an app origin if not production), and
 download the `walkthrough-<run id>` artifact: the `.mp4`, one still per
 caption under `frames/`, and `run-log.json`.
 
+A take with any failure never replaces an MP4 already in its output folder.
+It is written beside it as `<name>.failed.mp4`, and `run-log.json`'s `video`
+entry then describes that file and names the kept one.
+
 A scenario kept elsewhere (a private one, say) renders from another
 repository's workflow that checks this one out at a commit, runs `bun install`
 in it, and runs its `record.mjs` on the scenario.

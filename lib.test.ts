@@ -414,6 +414,24 @@ describe("compose graphs", () => {
     expect(matchSelectOption(foldedDefault, "1", "tier", 1)).toEqual({ value: "2", label: "1" });
     // Even if catalog defaults were unavailable, numeric 1 must NEVER fall back to selecting code 2 labelled "1".
     expect(() => matchSelectOption(foldedDefault, 1, "tier")).toThrow(/no option 1/);
+    // Round 4 P1-7: the default is code 2 with display label "1". Without the
+    // catalog default, a YAML number 1 must not match the folded default by
+    // its label (nor by "default — 1").
+    const relabelledDefault = [
+      { value: "", label: "default — 1" },
+      { value: "3", label: "Tier C" },
+    ];
+    expect(() => matchSelectOption(relabelledDefault, 1, "tier")).toThrow(/no option 1/);
+    expect(() => matchSelectOption([{ value: "", label: "1" }, { value: "3", label: "Tier C" }], 1, "tier")).toThrow(/no option 1/);
+    // With the catalog default the folded option matches the code, not the label.
+    expect(matchSelectOption(relabelledDefault, 2, "tier", 2)).toEqual({ value: "", label: "default — 1" });
+    expect(() => matchSelectOption(relabelledDefault, 1, "tier", 2)).toThrow(/no option 1/);
+    // A boolean default's label is always String(presumed), so it still
+    // matches without the catalog, in both of the app's label styles.
+    expect(matchSelectOption([{ value: "", label: "false" }, { value: "true", label: "true" }], false, "flag")).toEqual({ value: "", label: "false" });
+    expect(matchSelectOption([{ value: "", label: "default — true" }, { value: "false", label: "false" }], true, "flag")).toEqual({ value: "", label: "default — true" });
+    // A quoted label still matches the folded default by its label.
+    expect(matchSelectOption(relabelledDefault, "1", "tier")).toEqual({ value: "", label: "default — 1" });
   });
 
   it("validate --base origins without allowing path traversal or trailing queries", () => {
@@ -425,6 +443,11 @@ describe("compose graphs", () => {
     expect(isValidOrigin("http://localhost?")).toBe(false);
     expect(isValidOrigin("http://localhost#")).toBe(false);
     expect(isValidOrigin("http://user@localhost")).toBe(false);
+    // Round 4 P3: new URL() treats a backslash as a path separator, so
+    // http://localhost\path\.. would normalize to http://localhost/.
+    expect(isValidOrigin("http://localhost\\path\\..")).toBe(false);
+    expect(isValidOrigin("http://localhost\\")).toBe(false);
+    expect(isValidOrigin("https://axiom.org\\")).toBe(false);
   });
 });
 
@@ -650,6 +673,22 @@ describe("results", () => {
     expect(withWrongOverflow?.primary).toBe(rightPrimary);
     expect(withWrongOverflow?.overflow).toBe(wrongRootOverflow);
     expect(withWrongOverflow?.outputs).toEqual({ x: true, a: 1 });
+
+    // Round 4 P2: a trailing wrong-root failure must not displace an earlier
+    // expected-root overflow; the overflow stays adopted and merged.
+    const rightOverflow = { sentAt: 11, status: 200, root: "us:expected/file", variables: ["b"], outputs: { b: 2 } };
+    const wrongRootFail = { sentAt: 12, status: 500, root: "us:other/file", variables: ["c"], outputs: null };
+    const withTrailingFail = pickRunResult([rightPrimary, rightOverflow, wrongRootFail], "x", "us:expected/file");
+    expect(withTrailingFail?.primary).toBe(rightPrimary);
+    expect(withTrailingFail?.overflow).toBe(rightOverflow);
+    expect(withTrailingFail?.outputs).toEqual({ x: true, a: 1, b: 2 });
+    // Round 3's wrong-root 200 overflow is still kept for the contract checks
+    // when a wrong-root failure follows it.
+    const keptWrong = pickRunResult([rightPrimary, wrongRootOverflow, wrongRootFail], "x", "us:expected/file");
+    expect(keptWrong?.overflow).toBe(wrongRootOverflow);
+    expect(keptWrong?.outputs).toEqual({ x: true, a: 1 });
+    // An expected-root failed overflow still never displaces the primary.
+    expect(pickRunResult([rightPrimary, { ...failedOverflow, root: "us:expected/file" }], "x", "us:expected/file")?.primary).toBe(rightPrimary);
 
     // Traced success followed only by single-root coverage verification keeps traced response.
     const traced = { sentAt: 20, status: 200, variables: ["x", "y"], outputs: { x: false, y: 1 } };
@@ -920,6 +959,42 @@ describe("video", () => {
       expect.stringContaining("never changed"),
       expect.stringContaining("no encoded frame"),
     ]);
+    // Round 4 P1-9: run 1's result never painted (its step ended at 2.2 s);
+    // run 2's form frame at 3.0 s must not satisfy run 1's checkpoint.
+    const twoRuns = [
+      { file: "form.jpg", t: 0, sha256: "form" },
+      { file: "next-form.jpg", t: 3.0, sha256: "next" },
+      { file: "result-2.jpg", t: 5.0, sha256: "res2" },
+    ];
+    expect(
+      captureProblems(twoRuns, {
+        from: 0,
+        to: 6,
+        fps: 25,
+        checkpoints: [
+          { label: "steps[2]", afterT: 2.0, beforeT: 2.2, beforeHash: "form" },
+          { label: "steps[5]", afterT: 4.9, beforeT: 5.2, beforeHash: "next" },
+        ],
+      }),
+    ).toEqual([expect.stringContaining("stalled before steps[2]")]);
+    // Without beforeT (the old unbounded window) the same take passed.
+    expect(
+      captureProblems(twoRuns, {
+        from: 0,
+        to: 6,
+        fps: 25,
+        checkpoints: [{ label: "steps[2]", afterT: 2.0, beforeHash: "form" }],
+      }),
+    ).toEqual([]);
+    // A result painted inside its own step passes.
+    expect(
+      captureProblems([...twoRuns, { file: "result-1.jpg", t: 2.05, sha256: "res1" }].sort((a, b) => a.t - b.t), {
+        from: 0,
+        to: 6,
+        fps: 25,
+        checkpoints: [{ label: "steps[2]", afterT: 2.0, beforeT: 2.2, beforeHash: "form" }],
+      }),
+    ).toEqual([]);
   });
 
   const grey = (level: number) => new Uint8Array(16).fill(level);

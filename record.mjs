@@ -902,29 +902,46 @@ async function unhighlight() {
 }
 
 async function findControl(name) {
-  const wants = new Set([lib.normalizeName(name)]);
+  // The app labels a field with its registry label when it has one, else its
+  // humanized name. Match the registry label first; fall back to the name only
+  // when no mounted label matches it, so another field whose label happens to
+  // read like this field's name (tier_threshold labelled "Tier" beside tier
+  // labelled "Credits") can't make the lookup ambiguous.
   const regLabel = currentRule?.inputLabels?.get(name);
-  if (regLabel) wants.add(lib.normalizeName(regLabel));
+  const tiers = [...new Set([regLabel ? lib.normalizeName(regLabel) : null, lib.normalizeName(name)].filter(Boolean))];
   const scanMounted = async () => {
     const labels = runSection(page).locator("label");
     const texts = await labels.evaluateAll((items) =>
       items.map((label) => [...label.children].find((child) => child.tagName === "SPAN")?.textContent ?? ""),
     );
-    const hits = texts.flatMap((text, i) => (wants.has(lib.normalizeName(text)) ? [i] : []));
-    return { labels, texts, hits };
+    const normalized = texts.map((text) => lib.normalizeName(text));
+    let hits = [];
+    let tier = -1;
+    for (const [i, want] of tiers.entries()) {
+      hits = normalized.flatMap((text, j) => (text === want ? [j] : []));
+      if (hits.length) {
+        tier = i;
+        break;
+      }
+    }
+    return { labels, texts, hits, tier };
   };
   let found = await scanMounted();
-  if (found.hits.length === 0) {
+  // A name-only match while the field has a registry label may be another
+  // field: search first, which mounts the labelled field if it exists.
+  if (found.hits.length === 0 || (regLabel && found.tier > 0)) {
     // In multi-entity household forms, only the active entity is mounted until
     // searching across entities mounts matching fields from every entity.
     const search = runSection(page).locator(lib.SELECTORS.inputSearch);
     if (await search.count()) {
+      // Searching types into the form on camera, so the log says when and why.
+      event(`${name}: searching the inputs (${found.hits.length === 0 ? "no mounted label matched" : "only the input name matched, not its label"})`);
       // household-composer.tsx searches `${field.name} ${humanizeRuleName(field.label)}`,
       // so canonical `name` always matches even when a registry label has punctuation.
       await search.first().fill(name);
       await page.waitForTimeout(150);
       found = await scanMounted();
-      if (found.hits.length === 0) {
+      if (found.hits.length === 0 || (regLabel && found.tier > 0)) {
         await search.first().fill(name.replace(/_/g, " "));
         await page.waitForTimeout(150);
         found = await scanMounted();
@@ -1018,6 +1035,17 @@ async function runStep(step) {
     const runSec = btn.closest(runSectionSel);
     const prevVisible = Boolean(prev && prev.getBoundingClientRect().height > 0);
     const btnInitiallyRunning = (btn.textContent ?? "").trim() === runningText;
+    const isRunning = (b) => (b.textContent ?? "").trim() === runningText;
+    // A button that already read "Running…" before this click (a hidden or
+    // leftover one) says nothing about this click, and neither does one the
+    // viewer can't see.
+    const preRunning = new Set(runSec ? [...runSec.querySelectorAll("button")].filter(isRunning) : []);
+    const isShown = (b) => {
+      const box = b.getBoundingClientRect();
+      if (box.width <= 0 || box.height <= 0) return false;
+      const style = getComputedStyle(b);
+      return style.visibility !== "hidden" && style.display !== "none" && Number(style.opacity) > 0;
+    };
     const state = { prevVisible, sawRunning: false, sheetReplacedOrHidden: !prevVisible, sheetMutated: false };
     window.__walkthroughRunState = state;
     const obs = new MutationObserver((records) => {
@@ -1031,7 +1059,7 @@ async function runStep(step) {
           if (btn.isConnected && tgt && (tgt === btn || btn.contains(tgt)) && (btn.textContent ?? "").trim() === runningText) {
             state.sawRunning = true;
           } else if (!btn.isConnected && runSec && tgt && (tgt === runSec || runSec.contains(tgt))) {
-            if ([...runSec.querySelectorAll("button")].some((b) => (b.textContent ?? "").trim() === runningText)) {
+            if ([...runSec.querySelectorAll("button")].some((b) => !preRunning.has(b) && isRunning(b) && isShown(b))) {
               state.sawRunning = true;
             }
           }
@@ -1104,8 +1132,8 @@ async function runStep(step) {
   checkCalcContract(calc, "primary");
   if (finalAdopted.overflow) checkCalcContract(finalAdopted.overflow, "overflow");
   for (const entry of mine()) {
-    if (entry !== calc && entry !== finalAdopted.overflow && entry.status === 200 && entry.root !== rule.file) {
-      fail(`steps[${step.index}]: unexpected calculate response for root ${JSON.stringify(entry.root)}, not ${rule.file}`);
+    if (entry !== calc && entry !== finalAdopted.overflow && entry.root !== rule.file) {
+      fail(`steps[${step.index}]: unexpected calculate request for root ${JSON.stringify(entry.root)} (status ${entry.status}), not ${rule.file}`);
     }
   }
   if (calculateSeconds > V.maxCalculateSeconds) fail(`steps[${step.index}]: calculate and render took ${calculateSeconds.toFixed(1)} s on camera (limit ${V.maxCalculateSeconds} s)`);
@@ -1150,10 +1178,17 @@ async function runStep(step) {
         await page.waitForTimeout(25);
       }
     }
+    const painted = capture.frames.some((f) => f.t >= renderedT);
+    record.screencastAfterResult = painted;
+    if (!painted) {
+      fail(`steps[${step.index}]: the screencast sent no frame after the result rendered`);
+      record.ok = false;
+    }
     // Ensure at least two output frame intervals follow so CFR resampling keeps it.
     await pause(2 / V.fps);
   }
-  captureCheckpoints.push({ label: `steps[${step.index}] (${rule.key})`, afterT: renderedT, beforeHash: preBodyHash });
+  // beforeT closes the checkpoint before the next step can change the page.
+  captureCheckpoints.push({ label: `steps[${step.index}] (${rule.key})`, afterT: renderedT, beforeT: now(), beforeHash: preBodyHash });
   event(`run ${rule.rule}: api=${JSON.stringify(finalAdopted.outputs?.[rule.rule])} headline="${headline?.label} ${headline?.value}"`);
   return { stepIndex: step.index, show: showState.show, answers: showState.answers, rule: showState.rule, ruleName: rule.rule, expected, record };
 }
@@ -1309,14 +1344,16 @@ if (VIDEO && firstPaint !== null && rawDir) {
         execFileSync("ffmpeg", ["-y", "-loglevel", "error", "-i", stagedMp4, "-vf", `select=eq(n\\,${frame})`, "-fps_mode", "vfr", "-frames:v", "1", path.join(OUT, "frames", `${String(i + 1).padStart(2, "0")}-${id}.png`)]);
       });
     }
+    // A failed take never replaces an existing MP4: it is kept beside it as
+    // <name>.failed.mp4, so the log names, sizes and hashes one file that
+    // survives the cleanup below.
     const takeOk = log.failures.length === 0;
-    if (takeOk || !fs.existsSync(mp4)) {
-      fs.renameSync(stagedMp4, mp4);
-    }
-    const statPath = (takeOk || !fs.existsSync(stagedMp4)) && fs.existsSync(mp4) ? mp4 : stagedMp4;
+    const keptMp4 = takeOk || !fs.existsSync(mp4) ? mp4 : path.join(OUT, `${scenario.name}.failed.mp4`);
+    fs.renameSync(stagedMp4, keptMp4);
+    const statPath = keptMp4;
     log.timeline = timeline;
     log.lead = lead;
-    log.video = { file: path.basename(mp4), seconds: duration, width: V.width, height: V.height + V.band, fps: V.fps, screencastFrames: capture.frames.length, capture: lib.captureIntervals(capture.frames.map((frame) => frame.t)), flashes, bytes: fs.statSync(statPath).size, sha256: createHash("sha256").update(fs.readFileSync(statPath)).digest("hex") };
+    log.video = { file: path.basename(keptMp4), ...(keptMp4 !== mp4 ? { kept: path.basename(mp4) } : {}), seconds: duration, width: V.width, height: V.height + V.band, fps: V.fps, screencastFrames: capture.frames.length, capture: lib.captureIntervals(capture.frames.map((frame) => frame.t)), flashes, bytes: fs.statSync(statPath).size, sha256: createHash("sha256").update(fs.readFileSync(statPath)).digest("hex") };
   } catch (err) {
     fail(`video: ${err?.message ?? err}`);
   } finally {
