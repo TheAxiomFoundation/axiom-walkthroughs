@@ -190,7 +190,23 @@ export function defaultTestsSource(file) {
   return { repo: "TheAxiomFoundation/rulespec-us", path: `us/${match[1]}.test.yaml` };
 }
 
+function remoteTestsProblems({ repo, ref, path }) {
+  const problems = [];
+  if (typeof repo !== "string" || !/^[a-z0-9-]+\/[a-z0-9._-]+$/i.test(repo) || /\/\.{1,2}$/.test(repo)) {
+    problems.push("repo: give a GitHub owner/name");
+  }
+  if (typeof ref !== "string" || !/^[0-9a-f]{40}$/i.test(ref)) {
+    problems.push("ref: pin a commit sha (40 hex digits), so the seeded facts can't drift");
+  }
+  if (typeof path !== "string" || !path.split("/").every((part) => part && part !== "." && !part.includes("..") && !/[^a-z0-9._-]/i.test(part))) {
+    problems.push("path: give a relative fixture path without parent segments or URL-special characters");
+  }
+  return problems;
+}
+
 export function testsUrl({ repo, ref, path }) {
+  const problems = remoteTestsProblems({ repo, ref, path });
+  if (problems.length) throw new Error(problems.join("; "));
   return `https://raw.githubusercontent.com/${repo}/${ref}/${path}`;
 }
 
@@ -293,8 +309,7 @@ export function normalizeScenario(raw) {
           testsSource = { repo: tests.repo ?? derived?.repo ?? null, ref: tests.ref ?? null, path: tests.path ?? derived?.path ?? null, local: tests.local ?? null };
           if (testsSource.local !== null && typeof testsSource.local !== "string") problems.push(`${where}.tests.local: give a path relative to the scenario file`);
           if (testsSource.local === null) {
-            if (!testsSource.repo || !testsSource.path) problems.push(`${where}.tests: give repo and path (derived only for us: ids)`);
-            if (typeof testsSource.ref !== "string" || !/^[0-9a-f]{7,40}$/.test(testsSource.ref)) problems.push(`${where}.tests.ref: pin a commit sha, so the seeded facts can't drift`);
+            problems.push(...remoteTestsProblems(testsSource).map((problem) => `${where}.tests.${problem}`));
           }
         }
       }
@@ -421,6 +436,24 @@ function bareName(key) {
   return tail.startsWith("input.") ? tail.slice("input.".length) : tail;
 }
 
+// Form/result checks use bare input names. Refuse a collision between module
+// identities rather than silently merging distinct facts under one name.
+function qualifiedInputProblems(keys) {
+  const problems = [];
+  const seen = new Map();
+  for (const key of new Set(keys)) {
+    const id = String(key);
+    const split = id.lastIndexOf("#");
+    if (split < 0) continue;
+    const name = bareName(id);
+    const module = id.slice(0, split);
+    if (seen.has(name) && seen.get(name) !== module) {
+      problems.push(`ambiguous input ${name}: qualified in both ${seen.get(name)} and ${module}`);
+    } else seen.set(name, module);
+  }
+  return problems;
+}
+
 function expectedValue(value) {
   if (value === "holds") return true;
   if (value === "not_holds") return false;
@@ -442,6 +475,8 @@ export function resolveCase(doc, caseName) {
   const found = cases.filter((item) => item?.name === caseName);
   if (found.length !== 1) throw new Error(`the tests file has ${found.length} cases named "${caseName}"`);
   const item = found[0];
+  const collisions = qualifiedInputProblems(Object.keys(item.input ?? {}));
+  if (collisions.length) throw new Error(collisions.join("; "));
   const inputs = {};
   for (const [key, value] of Object.entries(item.input ?? {})) inputs[bareName(key)] = value;
   const outputs = {};
@@ -473,16 +508,22 @@ export function feedingInputs(graph, ruleLegalId) {
   const rules = new Map((graph?.rules ?? []).map((rule) => [rule.legalId, rule]));
   const inputs = new Map((graph?.inputs ?? []).map((input) => [input.legalId, input.name]));
   const names = new Set();
+  const inputIds = new Set();
   const seen = new Set();
   const visit = (id) => {
     if (seen.has(id)) return;
     seen.add(id);
     const rule = rules.get(id);
     if (!rule) return;
-    for (const dep of rule.inputDeps ?? []) names.add(inputs.get(dep) ?? bareName(dep));
+    for (const dep of rule.inputDeps ?? []) {
+      inputIds.add(dep);
+      names.add(inputs.get(dep) ?? bareName(dep));
+    }
     for (const dep of rule.ruleDeps ?? []) visit(dep);
   };
   visit(ruleLegalId);
+  const collisions = qualifiedInputProblems(inputIds);
+  if (collisions.length) throw new Error(collisions.join("; "));
   return names;
 }
 
@@ -603,6 +644,8 @@ export function settledRootDefault(slot) {
  *   String(presumed); a number may not, because the app labels a numeric
  *   default with its display label (labels[presumed]), which can read "1"
  *   for code 2 (viewer-app.tsx, the closed-domain <select>).
+ * - a selected boolean option must also display its boolean meaning; numeric
+ *   enum codes may have their own display labels.
  * Throws if zero or more than one option matches at the winning tier.
  */
 export function matchSelectOption(options, value, name = "field", defaultValue = undefined) {
@@ -618,7 +661,15 @@ export function matchSelectOption(options, value, name = "field", defaultValue =
   const byValue = options.filter((o) => o.value === target || isDefaultMatch(o));
   const tiers = typeof value === "string" ? [byLabel, byValue] : [byValue];
   for (const matches of tiers) {
-    if (matches.length === 1) return matches[0];
+    if (matches.length === 1) {
+      const option = matches[0];
+      const meaning = option.value === "" ? defaultValue ?? value : option.value;
+      const boolean = typeof meaning === "boolean" || (option.value !== "" && ["true", "false"].includes(meaning));
+      if (boolean && option.label !== String(meaning) && !(option.value === "" && option.label === `default — ${meaning}`)) {
+        throw new Error(`${name}: option label ${JSON.stringify(option.label)} contradicts boolean value ${meaning}`);
+      }
+      return option;
+    }
     if (matches.length > 1) {
       throw new Error(`${name}: ${JSON.stringify(value)} matches ${matches.length} options (${matches.map((o) => `${o.label}=${JSON.stringify(o.value)}`).join(", ")})`);
     }
@@ -775,7 +826,7 @@ export function controlAnswer(raw) {
  * fact is sent the response must include an applied list naming it.
  */
 export function sentFactProblems(expected, sent, applied) {
-  const problems = [];
+  const problems = qualifiedInputProblems([...Object.keys(sent ?? {}), ...(Array.isArray(applied) ? applied : [])]);
   const sentByName = new Map();
   const sentRawKeys = new Map();
   for (const [key, value] of Object.entries(sent ?? {})) {

@@ -809,7 +809,7 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
   // headline + every matching overview row (both label and value cells) must be
   // on screen, unclipped, and uncovered.
   async function showResultFacts(stepIndex, record, calc, rule) {
-    const answers = Object.fromEntries([...setSoFar].map(([name, value]) => [name, lib.controlAnswer(value)]));
+    const answers = Object.fromEntries([...setSoFar].map(([name, { value }]) => [name, lib.controlAnswer(value)]));
     for (const [key, value] of Object.entries(calc.facts ?? {})) {
       const hash = String(key).lastIndexOf("#");
       const tail = hash >= 0 ? String(key).slice(hash + 1) : String(key);
@@ -947,8 +947,8 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
     return control.evaluate((el) => ({
       tag: el.tagName.toLowerCase(),
       value: el.value,
-      shown: el.tagName === "SELECT" ? (el.options[el.selectedIndex]?.textContent ?? "").trim() : el.value,
-      options: el.tagName === "SELECT" ? [...el.options].map((o) => ({ value: o.value, label: (o.textContent ?? "").trim() })) : null,
+      shown: el.tagName === "SELECT" ? (el.options[el.selectedIndex]?.label ?? "").trim() : el.value,
+      options: el.tagName === "SELECT" ? [...el.options].map((o) => ({ value: o.value, label: o.label.trim() })) : null,
     }));
   }
 
@@ -957,17 +957,25 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
     await control.waitFor({ state: "visible", timeout: 20000 });
     const state = await controlState(control);
     let target = String(value);
+    let targetShown = target;
     if (state.tag === "select") {
       const defaultValue = currentRule?.inputDefaults?.get(name);
       const option = lib.matchSelectOption(state.options, value, name, defaultValue);
       target = option.value;
+      targetShown = option.label;
     }
+    const remember = (actual) => {
+      if (actual.value !== target || actual.shown !== targetShown) {
+        throw new Error(`${name}: wanted ${JSON.stringify(value)} (label ${JSON.stringify(targetShown)}, value ${JSON.stringify(target)}), the field shows ${JSON.stringify(actual.shown)} (value ${JSON.stringify(actual.value)})`);
+      }
+      setSoFar.set(name, { value: target, shown: targetShown });
+    };
     // For numeric <input> controls, the app can display a plainDefault value while
     // React state is still undefined (unsent). Only skip editing an <input> when
     // this take already set it earlier to that same value.
     const canSkipUnchanged = state.tag === "select" ? state.value === target : (setSoFar.has(name) && state.value === target);
     if (canSkipUnchanged) {
-      setSoFar.set(name, state.value);
+      remember(state);
       log.sets.push({ t: now(), name, value, shows: state.shown, unchanged: true });
       event(`${name} already shows ${state.shown}`);
       return;
@@ -989,8 +997,7 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
     await page.waitForTimeout(600);
     await unhighlight();
     const after = await controlState(control);
-    if (after.value !== target) fail(`${name}: wanted ${JSON.stringify(value)}, the field shows ${JSON.stringify(after.shown)}`);
-    setSoFar.set(name, after.value);
+    remember(after);
     log.sets.push({ t: now(), name, value, shows: after.shown });
     event(`set ${name}: shows ${after.shown}`);
   }
@@ -1041,20 +1048,22 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
   }
 
   let currentRule = null;
-  // Every fact the scenario set on the open rule, with its control's value then.
+  // Every fact the scenario set on the open rule, with its raw value and displayed label then.
   const setSoFar = new Map();
   async function runStep(step) {
     const rule = currentRule;
     const failuresBefore = log.failures.length;
+    await rateGate(page, `steps[${step.index}]`);
     // "Change one fact" holds only if every other field still shows what the
     // scenario set: re-read them all before the run.
     const form = {};
     for (const [name, recorded] of setSoFar) {
       const state = await controlState(await findControl(name));
-      if (state.value !== recorded) fail(`steps[${step.index}]: ${name} changed from ${JSON.stringify(recorded)} to ${JSON.stringify(state.value)} (shows ${state.shown}) before the run`);
+      if (state.value !== recorded.value || state.shown !== recorded.shown) {
+        throw new Error(`steps[${step.index}]: ${name} changed from ${JSON.stringify(recorded.shown)} (value ${JSON.stringify(recorded.value)}) to ${JSON.stringify(state.value)} (shows ${JSON.stringify(state.shown)}) before the run`);
+      }
       form[name] = lib.controlAnswer(state.value);
     }
-    await rateGate(page, `steps[${step.index}]`);
     const button = runButton(page);
     await highlight(button, "Run scenario");
     // Track the result content through this click and the adopted response(s).
@@ -1068,9 +1077,10 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
       await button.click();
       await unhighlight();
       await waitForResult(page, 60000);
-      const adopted = await waitForCalculation(mine, rule.rule, rule.file, 30000);
+      await waitForCalculation(mine, rule.rule, rule.file, 30000);
       await watcher.drain();
-      finalAdopted = lib.pickRunResult(mine(), rule.rule, rule.file) ?? adopted;
+      finalAdopted = lib.pickRunResult(mine(), rule.rule, rule.file);
+      if (!finalAdopted) throw new Error(`no adopted calculate answer named ${rule.rule} for ${rule.file} after draining calculate responses`);
       const deadline = Date.now() + 10000;
       do {
         freshness = await page.evaluate(() => window.__walkthroughResult?.read() ?? null);
@@ -1165,6 +1175,8 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
       capture = await startCapture(cdp, { dir: rawDir, t0, viewport, fail });
     }
     for (const step of scenario.steps) {
+      const checkpointsBefore = captureCheckpoints.length;
+      const beforeStepHash = latestPaintHash();
       if (step.captionWhen === "before") {
         // A caption about a field shows once that field is on screen.
         const first = step.kind === "set" || step.kind === "set_case" ? Object.keys(step.facts)[0] : null;
@@ -1208,7 +1220,11 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
         }
         case "set":
         case "set_case":
-          for (const [name, value] of Object.entries(step.facts)) await setFact(name, value);
+          for (const [name, value] of Object.entries(step.facts)) {
+            const beforeHash = latestPaintHash();
+            await setFact(name, value);
+            await captureCheckpoint(`steps[${step.index}] (${name} set)`, now(), beforeHash);
+          }
           break;
         case "month": {
           const field = page.locator(lib.SELECTORS.periodInput);
@@ -1236,6 +1252,13 @@ async function recordScenario(browser, viewport, takeDir, rawDir) {
           break;
         default:
           throw new Error(`unknown step ${step.kind}`);
+      }
+      // Coverage of open/result and individual fact checkpoints is not enough:
+      // every other captioned action and form navigation must also paint before
+      // the next step. Static pages can use the existing checkpoint's tick.
+      if (capture && captureCheckpoints.length === checkpointsBefore &&
+          (step.caption || ["tab", "month", "edit_inputs"].includes(step.kind))) {
+        await captureCheckpoint(`steps[${step.index}] (${step.kind})`, now(), beforeStepHash);
       }
       if (step.captionWhen === "after") {
         await pause(firstOpen ? 0 : V.settle);

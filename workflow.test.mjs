@@ -52,6 +52,40 @@ it("keeps short scenario names distinct from escaped and shortened names", () =>
   expect(shortened).not.toBe(scenarioOutputName(`${decodeURIComponent(shortened)}.yaml`));
 });
 
+it("discovers nested regression scenarios on scheduled and pull request runs", () => {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-workflow-"));
+  const recordStep = steps.find(({ id }) => id === "record");
+  try {
+    for (const file of ["node_modules", "lib.mjs", "workflow.mjs"]) {
+      fs.symlinkSync(path.resolve(file), path.join(repo, file));
+    }
+    fs.writeFileSync(path.join(repo, "record.mjs"), `
+      import fs from "node:fs";
+      fs.mkdirSync(process.argv[process.argv.indexOf("--out") + 1], { recursive: true });
+    `);
+    fs.mkdirSync(path.join(repo, "scenarios/nested"), { recursive: true });
+    for (const [name, regression] of [["top", true], ["nested/reg", true], ["nested/other", false]]) {
+      fs.writeFileSync(path.join(repo, `scenarios/${name}.yaml`), `regression: ${regression}\n`);
+    }
+    for (const event of ["schedule", "pull_request"]) {
+      const run = spawnSync("bash", ["-c", recordStep.run], {
+        cwd: repo,
+        env: { ...process.env, TMPDIR: fs.realpathSync(repo), GITHUB_EVENT_NAME: event },
+        encoding: "utf8",
+        timeout: 10_000,
+      });
+      expect(run.error).toBeUndefined();
+      expect(run.status, run.stderr).toBe(0);
+      expect(fs.readdirSync(path.join(repo, "out")).sort()).toEqual([
+        scenarioOutputName("scenarios/nested/reg.yaml"), scenarioOutputName("scenarios/top.yaml"),
+      ]);
+      fs.rmSync(path.join(repo, "out"), { recursive: true });
+    }
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 it("verifies the canonical take and selects only its manifested files for upload", () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-verify-"));
   const out = path.join(repo, "out");

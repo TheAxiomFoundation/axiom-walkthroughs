@@ -178,7 +178,7 @@ describe("the app DOM the recorder drives", () => {
 });
 
 describe("checked-in scenarios", () => {
-  const files = fs.readdirSync(SCENARIOS).filter((file) => file.endsWith(".yaml"));
+  const files = fs.readdirSync(SCENARIOS, { recursive: true }).filter((file) => file.endsWith(".yaml"));
 
   it("include the regression scenario", () => {
     expect(files).toContain("reg-f-1006.yaml");
@@ -186,7 +186,7 @@ describe("checked-in scenarios", () => {
 
   it.each(files)("%s is valid and named after its file", (file) => {
     const scenario = normalizeScenario(yaml.load(fs.readFileSync(path.join(SCENARIOS, file), "utf8")));
-    expect(`${scenario.name}.yaml`).toBe(file);
+    expect(`${scenario.name}.yaml`).toBe(path.basename(file));
   });
 
   it.each(files)("%s's captions fit the band in the caption font", (file) => {
@@ -313,6 +313,24 @@ describe("normalizeScenario", () => {
       local: null,
     });
   });
+
+  it.each([
+    [{ ref: "abc1234" }, "ref"],
+    [{ repo: "owner/repo/extra" }, "repo"],
+    [{ repo: "owner/.." }, "repo"],
+    [{ repo: "owner/repo?ref=main" }, "repo"],
+    [{ path: "/us/x.test.yaml" }, "path"],
+    [{ path: "us/../x.test.yaml" }, "path"],
+    [{ path: "us/x.test.yaml?ref=main" }, "path"],
+    [{ path: "us/x#main.test.yaml" }, "path"],
+    [{ path: "us/%2e%2e/x.test.yaml" }, "path"],
+    [{ path: "us\\x.test.yaml" }, "path"],
+  ])("rejects mutable or unsafe remote companion source %j", (override, field) => {
+    const raw: any = base();
+    raw.rules.r.tests = { repo: "owner/repo", ref: "a".repeat(40), path: "us/x.test.yaml", ...override };
+    expect(problemsOf(raw).join("\n")).toContain(`rules.r.tests.${field}:`);
+    expect(() => testsUrl(raw.rules.r.tests)).toThrow();
+  });
 });
 
 describe("links", () => {
@@ -326,7 +344,8 @@ describe("links", () => {
 
   it("find companion tests", () => {
     expect(defaultTestsSource("uk:ukpga/2012/5")).toBeNull();
-    expect(testsUrl({ repo: "o/r", ref: "abc1234", path: "us/x.test.yaml" })).toBe("https://raw.githubusercontent.com/o/r/abc1234/us/x.test.yaml");
+    const ref = "abc1234".padEnd(40, "0");
+    expect(testsUrl({ repo: "o/r", ref, path: "us/x.test.yaml" })).toBe(`https://raw.githubusercontent.com/o/r/${ref}/us/x.test.yaml`);
   });
 });
 
@@ -353,6 +372,11 @@ describe("companion-test cases", () => {
       inputs: { individual_has_serious_or_complex_medical_condition: true, individual_years_in_recovery_from_substance_use_disorder: 0, unrelated_input: false },
       outputs: { medically_frail_or_special_medical_needs: true, other: false, amount: 12.5, missing_val: null },
     });
+  });
+
+  it("rejects colliding qualified companion inputs before reducing them to bare names", () => {
+    expect(() => resolveCase([{ name: "collision", input: { "us:f#input.x": true, "us:g#input.x": false } }], "collision"))
+      .toThrow(/ambiguous.*x/i);
   });
 
   it("must name exactly one case and reject null/missing expected outputs", () => {
@@ -437,6 +461,16 @@ describe("compose graphs", () => {
     expect([...deps.directRules]).toEqual(["mid"]);
     expect([...(deps.ancestorByInput.get("b") ?? [])]).toEqual(["mid"]);
     expect([...(deps.ancestorByInput.get("c") ?? [])]).toEqual(["mid"]);
+  });
+
+  it("rejects colliding qualified feeding inputs in different modules", () => {
+    const collision = {
+      ...graph,
+      rules: graph.rules.map((rule) => rule.name === "mid"
+        ? { ...rule, inputDeps: [...rule.inputDeps, "us:g#input.a"] } : rule),
+      inputs: [...graph.inputs, { legalId: "us:g#input.a", name: "a" }],
+    };
+    expect(() => feedingInputs(collision, "us:f#top")).toThrow(/ambiguous.*a/i);
   });
 
   it("must headline only the focused rule", () => {
@@ -845,6 +879,14 @@ describe("results", () => {
     ]);
   });
 
+  it("rejects a qualified applied fact from a different module with the same bare name", () => {
+    expect(sentFactProblems(
+      { x: { isDefault: false, value: true } },
+      { "us:f#input.x": true },
+      ["us:g#input.x"],
+    )).toEqual([expect.stringMatching(/ambiguous.*x/i)]);
+  });
+
   it("leave enough room under the calculate rate limit for the full recovery budget", () => {
     const now = 100_000;
     // Default reserve is 14 out of 20 (allowed = 6).
@@ -994,7 +1036,7 @@ describe("take artifacts", () => {
     expect(fs.readFileSync(path.join(out, videoFile), "utf8")).toBe(attempt);
   };
 
-  const crashPublish = (out: string, videoFile: string, point: "mp4" | "retirement", stillFile = "01-title.png") => {
+  const crashPublish = (out: string, videoFile: string, point: "frames" | "mp4" | "retirement", stillFile = "01-title.png") => {
     const script = `
       import fs from "node:fs";
       import path from "node:path";
@@ -1003,9 +1045,10 @@ describe("take artifacts", () => {
       const rename = fs.renameSync;
       fs.renameSync = (source, destination) => {
         rename(source, destination);
-        const reached = point === "mp4"
-          ? destination === path.join(out, videoFile)
-          : source === path.join(out, ".publish-lock");
+        const reached = point === "frames"
+          ? destination === path.join(out, "frames") || destination === path.join(out, "frames", stillFile)
+          : point === "mp4" ? destination === path.join(out, videoFile)
+            : source === path.join(out, ".publish-lock");
         if (reached) process.kill(process.pid, "SIGKILL");
       };
       const log = { attempt: "interrupted", failures: [], video: { file: videoFile } };
@@ -1080,6 +1123,42 @@ describe("take artifacts", () => {
       expect(await render(out, videoFile, "successful retry")).toBe(accepted);
       expectPublished(out, videoFile, "successful retry");
       expect(fs.existsSync(lock)).toBe(false);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses interrupted first publication without removing an unrelated still", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-first-interruption-"));
+    try {
+      crashPublish(out, "demo.mp4", "frames");
+      const still = path.join(out, "frames", "reference.png");
+      fs.writeFileSync(still, "unrelated");
+
+      const rejected = await render(out, "demo.mp4", "failed retry", "still extraction failed");
+      expect(fs.readFileSync(still, "utf8")).toBe("unrelated");
+      expect(fs.readFileSync(path.join(out, "frames", "01-title.png"), "utf8")).toBe("interrupted");
+      expect(fs.existsSync(path.join(out, "run-log.json"))).toBe(false);
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8")).failures).toContain("publish take: re-record: unsupported take layout");
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses interrupted rerender recovery if a moved still no longer matches its hash", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-interrupted-hash-"));
+    const videoFile = "demo.mp4";
+    try {
+      await render(out, videoFile, "first");
+      crashPublish(out, videoFile, "mp4");
+      const still = path.join(out, "frames", "01-title.png");
+      fs.writeFileSync(still, "unrelated replacement");
+
+      const rejected = await render(out, videoFile, "failed retry", "still extraction failed");
+      expect(fs.readFileSync(still, "utf8")).toBe("unrelated replacement");
+      expect(fs.readFileSync(path.join(out, videoFile), "utf8")).toBe("interrupted");
+      expect(fs.existsSync(path.join(out, "run-log.json"))).toBe(false);
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8")).failures).toContain("publish take: re-record: unsupported take layout");
     } finally {
       fs.rmSync(out, { recursive: true, force: true });
     }
@@ -1424,6 +1503,28 @@ describe("video", () => {
       expect.stringContaining("stalled before steps[0]"),
     ]);
     expect(captureProblems([loading, loaded], { ...output, checkpoints })).toEqual([]);
+  });
+
+  it("rejects a screencast stalled throughout tab selection, facts and editing", () => {
+    const paints = [
+      { file: "loading.jpg", t: 0, sha256: "loading" },
+      { file: "open.jpg", t: 0.6, sha256: "open" },
+      { file: "result.jpg", t: 14.01, sha256: "result" },
+    ];
+    const checkpoints = [
+      { label: "open", afterT: 0.5, beforeT: 0.9, beforeHash: "loading" },
+      { label: "tab", afterT: 2, beforeT: 2.5, beforeHash: "open" },
+      { label: "fact one", afterT: 4, beforeT: 4.5, beforeHash: "tab" },
+      { label: "fact two", afterT: 6, beforeT: 6.5, beforeHash: "fact one" },
+      { label: "edit inputs", afterT: 9, beforeT: 9.5, beforeHash: "fact two" },
+      { label: "fact three", afterT: 11, beforeT: 11.5, beforeHash: "edit inputs" },
+      { label: "result", afterT: 14, beforeT: 14.5, beforeHash: "fact three" },
+    ];
+    const output = { from: 0.2, to: 15, fps: 25, checkpoints };
+
+    expect(captureProblems(paints, output)).toEqual(checkpoints.slice(1, -1).map((cp) => expect.stringContaining(`stalled before ${cp.label}`)));
+    const normal = [...paints, ...checkpoints.slice(1, -1).map((cp, i) => ({ file: `${i}.jpg`, t: cp.afterT + 0.1, sha256: cp.label }))];
+    expect(captureProblems(normal, output)).toEqual([]);
   });
 
   it("rejects a frame painted at 0.50 s and delivered at 3.05 s for a 3.00 s checkpoint", async () => {

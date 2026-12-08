@@ -94,7 +94,7 @@ jobs:
           const dispatch = process.env.GITHUB_EVENT_NAME === "workflow_dispatch";
           const files = dispatch
             ? [process.env.SCENARIO]
-            : fs.readdirSync(root).filter((f) => f.endsWith(".yaml")).sort().map((f) => path.join(root, f));
+            : fs.readdirSync(root, { recursive: true }).filter((f) => f.endsWith(".yaml")).sort().map((f) => path.join(root, f));
           for (const file of files) {
             const full = resolveScenarioInput(root, file, repo);
             if (dispatch || isRegressionScenario(yaml.load(fs.readFileSync(full, "utf8")))) {

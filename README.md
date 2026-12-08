@@ -24,7 +24,8 @@ in it after verifying their hashes. Each failed take saves its run log and
 any artifacts it produced under `failed-take-*/`. A `--no-video` run against
 a folder with a passing video saves its stills and log under `stills-*/`.
 If the recorder reports `re-record: unsupported take layout`, choose a fresh
-output folder.
+output folder; interrupted publications whose artifact ownership cannot be
+verified leave the existing artifacts untouched.
 
 A scenario kept elsewhere (a private one, say) renders from another
 repository's workflow that checks this one out at a commit, runs `bun install`
@@ -94,7 +95,7 @@ after `lead` seconds (default 0.9). On `set` and `set_case` the first field
 scrolls into view before its caption shows.
 
 To seed facts from companion tests, give the rule a tests source pinned to a
-commit, so the video can't drift with the tests:
+full 40-hex commit SHA, so the video can't drift with the tests:
 
 ```yaml
 rules:
@@ -175,9 +176,10 @@ another. A missing font fails the take; there is no fallback face.
 - The video is built from Chrome's screencast frames (a JPEG each time the
   page changes, stamped with when Chrome drew it) sampled at exact `video.fps`
   intervals, not Playwright's `recordVideo`, whose VP8 keyframes washed the
-  page out for a frame or two every 5.12 seconds. Stalled screencasts and CDP
-  ack/stop errors fail the take. A finished video whose page flashes for one
-  or two frames (whole-frame, chroma-only, localized tile, or during smooth
+  page out for a frame or two every 5.12 seconds. Each scripted captioned
+  action and each fact entry needs a painted frame that survives resampling;
+  stalled screencasts and CDP ack/stop errors fail the take. A finished video
+  whose page flashes for one or two frames (whole-frame, chroma-only, localized tile, or during smooth
   scrolling) fails the take (`findFlashes` in `lib.mjs`; `video.flashes` in
   the run log).
 
@@ -195,8 +197,9 @@ bun run test
 
 CI (`.github/workflows/test.yml`) runs the tests on pushes to `main`, pull
 requests, manual dispatch, and a daily schedule against axiom.org's master.
-`.github/workflows/record.yml` records every `regression: true` scenario
-against production on recorder pull requests and on a daily schedule
+`.github/workflows/record.yml` recursively discovers `regression: true` scenarios
+under `scenarios/` and records them against production on recorder pull requests
+and on a daily schedule
 (best-effort under GitHub Actions scheduling), and records the single supplied
 scenario path on manual dispatch. Failed takes upload diagnostics under
 `failed-walkthrough-<run id>` rather than the passing `walkthrough-<run id>`
