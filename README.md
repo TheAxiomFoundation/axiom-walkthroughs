@@ -109,14 +109,25 @@ missing glyphs and captions that do not fit are errors.
   including transitive dependencies, use `file#name` (for example,
   `us:example#example_fact`). RuleSpec companion input keys and package graph IDs
   use `file#input.name` (for example, `us:example#input.example_fact`). The spellings
-  match when the module and local symbol agree. Duplicate and ambiguous
-  identities are rejected. Genuinely unrelated companion inputs may be dropped.
-  Unqualified compatibility keys must identify a single graph input.
+  match when the module and local symbol agree, unless the key is a graph rule's
+  ID. Preflight rejects a graph that lists a feeding input's ID twice in
+  `inputs`, lists both spellings of one input, gives feeding inputs from
+  different modules the same name, or gives two feeding inputs the same
+  normalized control name.
+- A qualified companion input key must identify a feeding input when it is in
+  the open rule's own module or shares a feeding input's name; otherwise
+  preflight fails. Other companion input keys are dropped, and `set_case` notes
+  how many. Unqualified compatibility keys must identify a single graph input.
 - Companion cases must give the open rule's expected result by its qualified ID
   (`us:example#example_rule`). Additional `outputs` selections can use a
   qualified ID or a bare name that matches exactly one case output key. Cases
   with the same output name qualified by different modules fail preflight in
-  either key order. When present, a companion `period` must be a `YYYY-MM` string.
+  either key order. When present, a companion `period` must be a `YYYY-MM` string
+  in 1900–2199; an empty (null) `period` is refused.
+- The API reports results by bare rule name, so the recorder checks every run
+  output, from `expect` or a case, by that name. Each name must belong to exactly
+  one graph rule, the scenario's `rule` name must belong to the open rule's ID,
+  and two case outputs cannot map to the same name.
 - Each run must send exactly the answered inputs, with their verified control
   values. Both the adopted primary and overflow calculations must agree with the
   graph's qualified identities and the engine's applied list. The expected

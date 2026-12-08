@@ -27,7 +27,8 @@ const defaultSteps = [
 async function recordFixture({
   fault = null, video = false, defaultValue = false,
   steps = defaultSteps, controls = [fact], companion = null, overflow = false,
-  compose = false, companionOutput = null,
+  compose = false, companionOutput = null, companionInput = null,
+  graphRules = [], apiOutputs = {}, openRuleName = rule,
   captions = Object.fromEntries(steps.filter((step) => step.caption).map((step) => [step.caption, "A caption"])),
   pageEvaluate = () => undefined, onWait = () => {},
 } = {}) {
@@ -36,13 +37,14 @@ async function recordFixture({
   const out = path.join(scratch, "out");
   const inputs = controls.map((name) => ({ legalId: `${file}#${compose ? name : `input.${name}`}`, name }));
   const graph = {
-    rules: [{ legalId, name: rule, inputDeps: inputs.map((input) => input.legalId) }],
+    rules: [{ legalId, name: openRuleName, inputDeps: inputs.map((input) => input.legalId) }],
     inputs,
     ownOutputs: [legalId], terminalOutputs: [legalId],
   };
   if (overflow) {
     graph.rules.push({ legalId: `${file}#${overflowRule}`, name: overflowRule });
   }
+  graph.rules.push(...graphRules);
   let contexts = 0;
   const browser = {
     async close() {},
@@ -65,7 +67,7 @@ async function recordFixture({
           if (index >= 0) applied[index] = wrongInputId;
         }
         const variables = overflowRequest ? [overflowRule] : [rule, "trace"];
-        const outputs = overflowRequest ? { [overflowRule]: true } : { [rule]: true };
+        const outputs = overflowRequest ? { [overflowRule]: true } : { ...apiOutputs, [rule]: true };
         const body = { root: file, variables, facts, period };
         const req = {
           method: () => "POST", url: () => "https://axiom.org/api/axiom/runtime/calculate",
@@ -154,6 +156,7 @@ async function recordFixture({
       if (companion === "wrong input") {
         demo.input = { [wrongInputId]: demo.input[inputId] };
       }
+      if (companionInput !== null) demo.input = companionInput;
       if (companionOutput !== null) demo.output = companionOutput;
       fs.writeFileSync(path.join(scratch, config.rules.r.tests.local), yaml.dump(tests));
     }
@@ -321,6 +324,99 @@ it("uses a qualified companion output only when its rule is in the graph", async
   });
   expect(wrong).toMatchObject({ exitCode: 1, published: false, logFile: "failed-run-log.json" });
   expect(wrong.log.failures).toEqual(expect.arrayContaining([expect.stringContaining(wrongOutput)]));
+});
+
+// The API answers by bare rule name, so every name a run reads must belong to
+// exactly one graph rule, and the open rule's name to the open rule.
+const helperId = `${file}#helper`;
+const otherHelperId = "us:other#helper";
+const runWithOutputs = (outputs) => [...defaultSteps.slice(0, -1), { run: { case: "demo", outputs } }];
+const refusedBeforeCalculation = (result) => {
+  expect(result).toMatchObject({ exitCode: 1, published: false, passingVideo: false, logFile: "failed-run-log.json" });
+  expect(result.log.calculate).toEqual([]);
+};
+
+it("refuses a passing video when a selected output's graph name is the open rule's (N4)", async () => {
+  const result = await recordVideoFixture({
+    steps: runWithOutputs([helperId]), companion: "matching input",
+    graphRules: [{ legalId: helperId, name: rule }],
+    companionOutput: { [legalId]: "not_holds", [helperId]: "holds" },
+  });
+  refusedBeforeCalculation(result);
+  expect(result.log.failures).toEqual(expect.arrayContaining([
+    expect.stringContaining(`${legalId} and ${helperId} both map to graph rule name ${rule}`),
+    expect.stringContaining(`graph rule name ${rule} belongs to 2 rules (${legalId}, ${helperId})`),
+  ]));
+});
+
+it.each([
+  ["N1 us:other#helper", otherHelperId, { [otherHelperId]: "holds" }],
+  ["N2 us:example#helper", helperId, { [helperId]: "holds" }],
+  ["N1b bare helper", "helper", { [otherHelperId]: "holds" }],
+])("refuses a passing video when a selected output's graph name belongs to two rules (%s)", async (_case, selector, output) => {
+  const result = await recordVideoFixture({
+    steps: runWithOutputs([selector]), companion: "matching input",
+    graphRules: [{ legalId: helperId, name: "helper" }, { legalId: otherHelperId, name: "helper" }],
+    apiOutputs: { helper: true },
+    companionOutput: { [legalId]: "holds", ...output },
+  });
+  refusedBeforeCalculation(result);
+  expect(result.log.failures).toEqual([
+    expect.stringContaining(`graph rule name helper belongs to 2 rules (${helperId}, ${otherHelperId})`),
+  ]);
+});
+
+it("refuses a passing video when another module's rule shares the open rule's name (N3)", async () => {
+  const result = await recordVideoFixture({ graphRules: [{ legalId: otherRuleId, name: rule }] });
+  refusedBeforeCalculation(result);
+  expect(result.log.failures).toEqual([
+    expect.stringContaining(`graph rule name ${rule} belongs to 2 rules (${legalId}, ${otherRuleId})`),
+  ]);
+});
+
+it("refuses a passing video when the open rule's name belongs to a different graph rule", async () => {
+  const result = await recordVideoFixture({ openRuleName: "renamed_rule", graphRules: [{ legalId: helperId, name: rule }] });
+  refusedBeforeCalculation(result);
+  expect(result.log.failures).toEqual([
+    expect.stringContaining(`graph rule name ${rule} belongs to ${helperId}, not the open rule ${legalId}`),
+  ]);
+});
+
+it("refuses a passing video when the graph lists a selected output's rule ID twice", async () => {
+  const result = await recordVideoFixture({
+    steps: runWithOutputs([helperId]), companion: "matching input",
+    graphRules: [{ legalId: helperId, name: "helper" }, { legalId: helperId, name: "helper_copy" }],
+    apiOutputs: { helper: true },
+    companionOutput: { [legalId]: "holds", [helperId]: "holds" },
+  });
+  refusedBeforeCalculation(result);
+  expect(result.log.failures).toEqual([expect.stringContaining(`${helperId} is listed 2 times in r's graph`)]);
+});
+
+it("publishes a passing video for a selected output whose graph name is unique", async () => {
+  const result = await recordVideoFixture({
+    steps: runWithOutputs([helperId]), companion: "matching input",
+    graphRules: [{ legalId: helperId, name: "helper" }, { legalId: "us:other#other_helper", name: "other_helper" }],
+    apiOutputs: { helper: true },
+    companionOutput: { [legalId]: "holds", [helperId]: "holds" },
+  });
+  expect(result).toMatchObject({ exitCode: 0, published: true, passingVideo: true, logFile: "run-log.json" });
+  expect(result.log.failures).toEqual([]);
+  expect(result.log.runs[0].checks).toEqual([
+    { output: rule, expected: true, api: true, ok: true },
+    { output: "helper", expected: true, api: true, ok: true },
+  ]);
+});
+
+it("refuses a malformed companion input key in the open rule's module (N9)", async () => {
+  const nestedKey = `${file}#input.input.${fact}`;
+  const result = await recordFixture({
+    steps: [{ open: "r" }, { tab: "Run" }, { set_case: "demo" }, { run: { case: "demo" } }],
+    compose: true, companion: "matching input", companionInput: { [nestedKey]: true },
+  });
+  expect(result).toMatchObject({ exitCode: 1, published: false, logFile: "failed-run-log.json" });
+  expect(result.log.calculate).toEqual([]);
+  expect(result.log.failures).toEqual(expect.arrayContaining([expect.stringContaining(`qualified case input ${nestedKey}`)]));
 });
 
 it("rejects matching wrong-module sent and applied IDs in the primary calculation", async () => {

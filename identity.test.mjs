@@ -1,5 +1,5 @@
 import { expect, it } from "vitest";
-import { caseFacts, feedingInputs, resolveCase, sentFactProblems } from "./lib.mjs";
+import { caseFacts, feedingInputs, graphInputId, resolveCase, sentFactProblems } from "./lib.mjs";
 
 const ruleId = "us:example#example_rule";
 const nestedRuleId = "us:shared#nested_rule";
@@ -49,6 +49,9 @@ it.each([
   { kind: "structured", period: { period_kind: "custom", name: "day", start: "2027-01-15", end: "2027-01-15" } },
   { kind: "malformed", period: "2027-13" },
   { kind: "numeric", period: 202701 },
+  { kind: "null", period: null },
+  { kind: "pre-1900", period: "1899-12" },
+  { kind: "post-2199", period: "2200-01" },
 ])("rejects a $kind companion period with a message naming the case", ({ period }) => {
   const cases = [{ name: "period_example", period }];
   expect(() => resolveCase(cases, "period_example")).toThrow(/case ["']?period_example["']?.*period.*YYYY-MM/);
@@ -76,4 +79,81 @@ it("rejects duplicate and unexpected graph IDs in the applied list", () => {
     `${nestedId}: the engine listed the same applied input more than once`,
     `${directId}: the engine applied a fact which the scenario didn't set`,
   ]);
+});
+
+const composeId = "us:example#example_fact";
+const caseWith = (input) => resolveCase([{ name: "example", input }], "example");
+
+it.each([
+  ["both feed the rule", [composeId, directId]],
+  ["one is only listed", [directId]],
+])("rejects a graph that lists file#x and file#input.x as two inputs (%s)", (_case, inputDeps) => {
+  const bothSpellings = {
+    rules: [{ legalId: ruleId, inputDeps }],
+    inputs: [{ legalId: composeId, name: "compose_fact" }, { legalId: directId, name: "example_fact" }],
+  };
+  expect(() => feedingInputs(bothSpellings, ruleId)).toThrow(`graph lists ${composeId} and ${directId} as two inputs`);
+});
+
+it("never maps a rule ID onto the input that shares its local symbol", () => {
+  const ruleFactId = composeId;
+  const ruleAndInput = {
+    rules: [
+      { legalId: ruleId, inputDeps: [directId], ruleDeps: [ruleFactId] },
+      { legalId: ruleFactId, name: "example_fact" },
+    ],
+    inputs: [{ legalId: directId, name: "example_fact" }],
+  };
+  const feeding = feedingInputs(ruleAndInput, ruleId);
+  expect(graphInputId(ruleFactId, feeding)).toBeUndefined();
+  expect(() => caseFacts(caseWith({ [ruleFactId]: true }), feeding))
+    .toThrow(`qualified case input ${ruleFactId} does not match feeding input ${directId}`);
+  expect(sentFactProblems(new Map([[directId, true]]), { [ruleFactId]: true }, [ruleFactId], feeding)).toEqual([
+    `${ruleFactId}: the run sent a fact that does not identify a feeding input`,
+    `"${ruleFactId}": the engine applied a fact that does not identify a feeding input`,
+    "example_fact: the field shows true, but the run didn't send it",
+  ]);
+});
+
+it("does not resolve a nested input.input. key on a package graph", () => {
+  const feeding = feedingInputs(graph, ruleId);
+  const nestedKey = "us:example#input.input.example_fact";
+  expect(graphInputId(nestedKey, feeding)).toBeUndefined();
+  expect(sentFactProblems(new Map([[directId, true]]), { [nestedKey]: true }, [nestedKey], feeding)).toEqual([
+    `${nestedKey}: the run sent a fact that does not identify a feeding input`,
+    `"${nestedKey}": the engine applied a fact that does not identify a feeding input`,
+    "example_fact: the field shows true, but the run didn't send it",
+  ]);
+});
+
+it("resolves a file#name key to the package input file#input.name", () => {
+  const feeding = feedingInputs(graph, ruleId);
+  expect(graphInputId(composeId, feeding)).toBe(directId);
+  expect(caseFacts(caseWith({ [composeId]: true }), feeding)).toEqual({ facts: { example_fact: true }, dropped: [] });
+  expect(sentFactProblems(new Map([[directId, true]]), { [composeId]: true }, [composeId], feeding)).toEqual([]);
+});
+
+it.each([
+  "us:example#input.input.example_fact",
+  "us:example#INPUT.example_fact",
+  "us:example#",
+  "us:example#input.example_fact#",
+  "us:example#input.sibling_fact",
+])("refuses the unresolved companion key %s in the open rule's module", (key) => {
+  const feeding = feedingInputs(graph, ruleId);
+  expect(() => caseFacts(caseWith({ [directId]: true, [key]: true }), feeding))
+    .toThrow(`qualified case input ${key} is in us:example, the open rule's module, but does not identify a feeding input`);
+});
+
+it("still drops bare keys and keys from modules outside the open rule's", () => {
+  const feeding = feedingInputs(graph, ruleId);
+  const unrelated = ["us:unlisted#input.unlisted_fact", "us:unlisted#input.input.unlisted_fact", "us:unlisted#", "unrelated_input", unusedId];
+  const input = { [directId]: true, ...Object.fromEntries(unrelated.map((key) => [key, true])) };
+  expect(caseFacts(caseWith(input), feeding)).toEqual({ facts: { example_fact: true }, dropped: unrelated });
+});
+
+it("takes the alternate spelling only from a feeding map that lists the graph's rule IDs", () => {
+  const { byId, byName } = feedingInputs(graph, ruleId);
+  expect(graphInputId(directId, { byId, byName })).toBe(directId);
+  expect(graphInputId(composeId, { byId, byName })).toBeUndefined();
 });

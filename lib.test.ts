@@ -1032,9 +1032,12 @@ describe("recorder and capture failures", () => {
 
     try {
       fs.writeFileSync(scenario, yaml.dump(fixture));
+      // The child needs well under a second of CPU, but under heavy host load
+      // its wall time has exceeded 20 s. Give it 60 s, and the test 30 s more
+      // for its own setup and teardown.
       const result = spawnSync(process.execPath, ["--import", `data:text/javascript,${encodeURIComponent(stub)}`, "record.mjs", "--scenario", scenario, "--out", out, "--no-video"], {
         encoding: "utf8",
-        timeout: 20_000,
+        timeout: 60_000,
         env: { ...process.env, PLAYWRIGHT_BROWSERS_PATH: path.join(input, "missing-chromium") },
       });
       expect(result.error).toBeUndefined();
@@ -1045,7 +1048,7 @@ describe("recorder and capture failures", () => {
     } finally {
       fs.rmSync(input, { recursive: true, force: true });
     }
-  }, 30_000);
+  }, 90_000);
 
   it("logs an asynchronous frame write error and both capture teardown errors", async () => {
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-capture-"));

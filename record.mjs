@@ -155,7 +155,11 @@ async function preflight() {
       rule.graph = graph;
       rule.feeding = lib.feedingInputs(graph, rule.legalId);
       rule.deps = lib.directDependencies(graph, rule.legalId);
-      rule.ruleNames = new Set((graph?.rules ?? []).map((item) => item.name));
+      // API outputs are keyed by bare rule name; count every graph rule per name.
+      rule.rulesByName = new Map();
+      for (const item of graph?.rules ?? []) {
+        rule.rulesByName.set(item?.name, [...(rule.rulesByName.get(item?.name) ?? []), item?.legalId]);
+      }
       rule.inputLabels = new Map();
       rule.inputDefaults = new Map();
       try {
@@ -220,10 +224,23 @@ async function preflight() {
           const extracted = lib.expectedCaseOutputs(resolved, [rule.legalId, ...(step.arg.outputs ?? [])]);
           for (const problem of extracted.problems) fail(`${where}: ${problem}`);
           expect = Object.create(null);
+          const keyForName = new Map();
           for (const [key, value] of Object.entries(extracted.expect)) {
-            const name = key.includes("#") ? rule.graph?.rules?.find((item) => item.legalId === key)?.name : key;
-            if (name === undefined) fail(`${where}: ${key} is not a rule in ${rule.key}'s graph`);
-            else expect[name] = value;
+            const matches = key.includes("#") ? (rule.graph?.rules ?? []).filter((item) => item?.legalId === key) : null;
+            if (matches && matches.length > 1) {
+              fail(`${where}: ${key} is listed ${matches.length} times in ${rule.key}'s graph`);
+              continue;
+            }
+            const name = matches ? matches[0]?.name : key;
+            if (typeof name !== "string") {
+              fail(`${where}: ${key} is not a rule in ${rule.key}'s graph`);
+            } else if (keyForName.has(name)) {
+              // Never overwrite: one API value cannot verify two case outputs.
+              fail(`${where}: ${keyForName.get(name)} and ${key} both map to graph rule name ${name}`);
+            } else {
+              keyForName.set(name, key);
+              expect[name] = value;
+            }
           }
         } catch (err) {
           fail(`${where}: ${err.message}`);
@@ -235,7 +252,12 @@ async function preflight() {
         fail(`${where}: missing expected value for open rule ${rule.rule}`);
       }
       for (const output of Object.keys(expect)) {
-        if (!rule.ruleNames.has(output)) fail(`${where}: ${output} is not a rule in ${rule.key}'s graph`);
+        const owners = rule.rulesByName.get(output) ?? [];
+        if (owners.length === 0) fail(`${where}: ${output} is not a rule in ${rule.key}'s graph`);
+        else if (owners.length > 1) fail(`${where}: graph rule name ${output} belongs to ${owners.length} rules (${owners.join(", ")})`);
+        else if (output === rule.rule && owners[0] !== rule.legalId) {
+          fail(`${where}: graph rule name ${output} belongs to ${owners[0]}, not the open rule ${rule.legalId}`);
+        }
       }
       step.expect = expect;
     }

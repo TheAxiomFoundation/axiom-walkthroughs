@@ -510,7 +510,8 @@ export function expectedCaseOutputs(resolved, outputNames) {
 }
 
 /** The qualified input IDs that feed a rule in a compose graph, through every
- *  rule it depends on, and their unambiguous form control names. */
+ *  rule it depends on, and their unambiguous form control names. Also keeps
+ *  the graph's rule IDs and the open rule's module for companion keys. */
 export function feedingInputs(graph, ruleLegalId) {
   const rules = new Map((graph?.rules ?? []).map((rule) => [rule.legalId, rule]));
   const inputs = new Map();
@@ -530,6 +531,17 @@ export function feedingInputs(graph, ruleLegalId) {
     for (const dep of rule.ruleDeps ?? []) visit(dep);
   };
   visit(ruleLegalId);
+  // file#x and file#input.x spell one identity, so a graph may list only one.
+  const spellings = new Map();
+  for (const id of [...inputs.keys(), ...inputIds]) {
+    if (typeof id !== "string" || !id.includes("#")) continue;
+    const identity = `${id.slice(0, id.lastIndexOf("#"))}#${bareName(id)}`;
+    const other = spellings.get(identity);
+    if (other !== undefined && other !== id) {
+      throw new Error(`graph lists ${[other, id].sort().join(" and ")} as two inputs; they spell one identity`);
+    }
+    spellings.set(identity, id);
+  }
   const collisions = qualifiedNameProblems(inputIds, "input", bareName);
   if (collisions.length) throw new Error(collisions.join("; "));
   const byId = new Map();
@@ -550,16 +562,20 @@ export function feedingInputs(graph, ruleLegalId) {
     byId.set(id, name);
     byName.set(name, id);
   }
-  return { byId, byName };
+  const module = typeof ruleLegalId === "string" && ruleLegalId.includes("#")
+    ? ruleLegalId.slice(0, ruleLegalId.indexOf("#")) : null;
+  return { byId, byName, ruleIds: new Set(rules.keys()), module };
 }
 
 /** Bare keys resolve through the graph's exact control names. Qualified keys
- *  match the module and local symbol, with the optional input. prefix. */
+ *  match the module and local symbol, with the optional input. prefix. A
+ *  graph rule's ID never takes the alternate spelling onto an input. */
 export function graphInputId(key, feeding) {
   if (typeof key !== "string") return undefined;
   const split = key.lastIndexOf("#");
   if (split < 0) return feeding.byName.get(key);
   if (feeding.byId.has(key)) return key;
+  if (!(feeding.ruleIds instanceof Set) || feeding.ruleIds.has(key)) return undefined;
   const local = key.slice(split + 1);
   const name = bareName(key);
   const alternate = key.slice(0, split + 1) + (local === name ? `input.${name}` : name);
@@ -660,6 +676,10 @@ export function caseFacts(resolved, feeding, { skipFalse = false, mustReset = ne
         const bare = bareName(key);
         const conflictingId = feeding.byName.get(bare) ?? [...feeding.byId.keys()].find((inputId) => bareName(inputId) === bare);
         if (conflictingId !== undefined) throw new Error(`qualified case input ${key} does not match feeding input ${conflictingId}`);
+        // A file ID has no "#", so a key's module ends at its first "#".
+        if (feeding.module != null && key.slice(0, key.indexOf("#")) === feeding.module) {
+          throw new Error(`qualified case input ${key} is in ${feeding.module}, the open rule's module, but does not identify a feeding input`);
+        }
       }
       dropped.push(key);
       continue;
