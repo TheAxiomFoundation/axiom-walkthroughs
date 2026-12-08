@@ -77,6 +77,7 @@ jobs:
         run: |
           set -euo pipefail
           declare -a scenarios=()
+          declare -a names=()
           list_file="$(mktemp)"
           trap 'rm -f "$list_file"' EXIT
           node --input-type=module - > "$list_file" <<'NODE'
@@ -84,21 +85,27 @@ jobs:
           import path from "node:path";
           import yaml from "js-yaml";
           import { isRegressionScenario, resolveScenarioInput } from "./lib.mjs";
-          const root = path.resolve("scenarios");
+          const repo = process.cwd();
+          const root = path.join(repo, "scenarios");
           if (!fs.lstatSync(root).isDirectory()) throw new Error(`scenario input root must be a directory: ${root}`);
           const dispatch = process.env.GITHUB_EVENT_NAME === "workflow_dispatch";
           const files = dispatch
             ? [process.env.SCENARIO]
             : fs.readdirSync(root).filter((f) => f.endsWith(".yaml")).sort().map((f) => path.join(root, f));
           for (const file of files) {
-            const full = resolveScenarioInput(root, file, process.cwd());
+            const full = resolveScenarioInput(root, file, repo);
             if (dispatch || isRegressionScenario(yaml.load(fs.readFileSync(full, "utf8")))) {
-              process.stdout.write(`${full}\0`);
+              // Escape path separators to keep each scenario in its own directory under out/.
+              const requested = path.relative(repo, file);
+              const relative = requested.startsWith(`scenarios${path.sep}`) ? requested : path.relative(repo, full);
+              const name = encodeURIComponent(relative.replace(/\.yaml$/, "")).replaceAll("*", "%2A");
+              process.stdout.write(`${full}\0${name}\0`);
             }
           }
           NODE
-          while IFS= read -r -d '' file; do
+          while IFS= read -r -d '' file && IFS= read -r -d '' name; do
             scenarios+=("$file")
+            names+=("$name")
           done < "$list_file"
           rm -f "$list_file"
           if [ "${GITHUB_EVENT_NAME}" != "workflow_dispatch" ]; then BASE=https://axiom.org; fi
@@ -109,11 +116,9 @@ jobs:
           rate_log="$(mktemp)"
           trap 'rm -f "$rate_log"' EXIT
           status=0
-          for file in "${scenarios[@]}"; do
-            name=$(basename "$file" .yaml)
-            case "$name" in
-              ''|.|..) echo "Invalid scenario filename: $file" >&2; exit 1 ;;
-            esac
+          for index in "${!scenarios[@]}"; do
+            file=${scenarios[$index]}
+            name=${names[$index]}
             echo "::group::$name"
             if ! node record.mjs --scenario "$file" --base "$BASE" --out "out/$name" --rate-log "$rate_log"; then
               status=1

@@ -5,7 +5,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import yaml from "js-yaml";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   DEFAULTS,
   SOURCE_ANCHORS,
@@ -970,6 +970,22 @@ describe("captions", () => {
 });
 
 describe("take artifacts", () => {
+  const render = (out: string, videoFile: string, attempt: string, error?: string) => {
+    const log = { attempt, failures: [] as string[], video: { file: videoFile } };
+    return saveTake({ out, videoFile, check: false, log, fail: (message: string) => log.failures.push(message) }, async (stage) => {
+      fs.writeFileSync(path.join(stage, videoFile), attempt);
+      fs.writeFileSync(path.join(stage, "frames", "01-title.png"), attempt);
+      if (error) throw new Error(error);
+    });
+  };
+
+  const expectPublished = (out: string, videoFile: string, attempt: string) => {
+    expect(JSON.parse(fs.readFileSync(path.join(out, "run-log.json"), "utf8"))).toEqual({ attempt, failures: [], video: { file: videoFile } });
+    expect(fs.readdirSync(path.join(out, "frames"))).toEqual(["01-title.png"]);
+    expect(fs.readFileSync(path.join(out, "frames", "01-title.png"), "utf8")).toBe(attempt);
+    expect(fs.readFileSync(path.join(out, videoFile), "utf8")).toBe(attempt);
+  };
+
   it("keeps a failed rerender together and replaces all stills on the next success", async () => {
     const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-take-"));
     const videoFile = "demo.mp4";
@@ -1001,6 +1017,65 @@ describe("take artifacts", () => {
       expect(read(out, "frames/01-title.png")).toBe("third");
       expect(read(out, videoFile)).toBe("third");
       expect(JSON.parse(fs.readFileSync(accepted, "utf8"))).toMatchObject({ attempt: "third", failures: [] });
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers the previous take when a publisher dies during the swap", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-interrupted-"));
+    const videoFile = "demo.mp4";
+    const lock = path.join(out, ".publish-lock");
+    try {
+      const accepted = await render(out, videoFile, "first");
+      const script = `
+        import fs from "node:fs";
+        import path from "node:path";
+        import { saveTake } from "./take.mjs";
+        const [out, videoFile] = process.argv.slice(1);
+        const rename = fs.renameSync;
+        fs.renameSync = (source, destination) => {
+          rename(source, destination);
+          if (destination === path.join(out, "frames")) process.kill(process.pid, "SIGKILL");
+        };
+        const log = { attempt: "interrupted", failures: [], video: { file: videoFile } };
+        await saveTake({ out, videoFile, check: false, log, fail: (message) => log.failures.push(message) }, async (stage) => {
+          fs.writeFileSync(path.join(stage, videoFile), log.attempt);
+          fs.writeFileSync(path.join(stage, "frames", "01-title.png"), log.attempt);
+        });
+      `;
+      const killed = spawnSync(process.execPath, ["--input-type=module", "--eval", script, out, videoFile], { encoding: "utf8", timeout: 5_000 });
+      expect(killed.error).toBeUndefined();
+      expect(killed.signal, killed.stderr).toBe("SIGKILL");
+      expect(fs.existsSync(lock)).toBe(true);
+      expect(fs.readFileSync(path.join(out, "frames", "01-title.png"), "utf8")).toBe("interrupted");
+
+      const rejected = await render(out, videoFile, "failed retry", "still extraction failed");
+      expect(rejected).not.toBe(accepted);
+      expect(JSON.parse(fs.readFileSync(rejected, "utf8")).failures).toEqual(["recording: still extraction failed"]);
+      expect(fs.existsSync(lock)).toBe(false);
+      expectPublished(out, videoFile, "first");
+
+      expect(await render(out, videoFile, "successful retry")).toBe(accepted);
+      expectPublished(out, videoFile, "successful retry");
+      expect(fs.existsSync(lock)).toBe(false);
+    } finally {
+      fs.rmSync(out, { recursive: true, force: true });
+    }
+  });
+
+  it("removes the previous published video when the scenario is renamed", async () => {
+    const out = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-renamed-"));
+    try {
+      const accepted = await render(out, "before.mp4", "before");
+      fs.writeFileSync(path.join(out, "unrelated.failed.mp4"), "failed video");
+      fs.writeFileSync(path.join(out, "unrelated.mp4"), "unrelated video");
+
+      expect(await render(out, "after.mp4", "after")).toBe(accepted);
+      expect(fs.existsSync(path.join(out, "before.mp4"))).toBe(false);
+      expectPublished(out, "after.mp4", "after");
+      expect(fs.readFileSync(path.join(out, "unrelated.failed.mp4"), "utf8")).toBe("failed video");
+      expect(fs.readFileSync(path.join(out, "unrelated.mp4"), "utf8")).toBe("unrelated video");
     } finally {
       fs.rmSync(out, { recursive: true, force: true });
     }
@@ -1046,7 +1121,7 @@ describe("take artifacts", () => {
     try {
       const file = await saveTake({ out, videoFile: "demo.mp4", check: false, log, fail }, async (stage) => {
         const capture = await startCapture(cdp, { dir: path.join(stage, "missing"), t0: Date.now(), viewport: DEFAULTS, fail });
-        cdp.emit("Page.screencastFrame", { data: "YQ==", sessionId: 1 });
+        cdp.emit("Page.screencastFrame", { data: "YQ==", metadata: { timestamp: Date.now() / 1000 }, sessionId: 1 });
         // The frame write can reject before the recorder ever calls stop().
         await expect.poll(() => log.failures).toEqual([expect.stringContaining("screencast write 000000.jpg: ENOENT")]);
         await capture.stop();
@@ -1128,6 +1203,57 @@ describe("video", () => {
       expect.stringContaining("stalled before steps[0]"),
     ]);
     expect(captureProblems([loading, loaded], { ...output, checkpoints })).toEqual([]);
+  });
+
+  it("rejects a frame painted at 0.50 s and delivered at 3.05 s for a 3.00 s checkpoint", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-capture-"));
+    const t0 = 1_800_000_000_000;
+    const clock = vi.spyOn(Date, "now").mockReturnValue(t0 + 250);
+    const cdp = Object.assign(new EventEmitter(), { send: vi.fn(), detach: vi.fn() });
+    cdp.send.mockResolvedValue(undefined);
+    const fail = vi.fn();
+
+    try {
+      const capture = await startCapture(cdp, { dir, t0, viewport: DEFAULTS, fail });
+      cdp.emit("Page.screencastFrame", { data: "YQ==", metadata: { timestamp: (t0 + 200) / 1000 }, sessionId: 1 });
+      clock.mockReturnValue(t0 + 3_050);
+      cdp.emit("Page.screencastFrame", { data: "Yg==", metadata: { timestamp: (t0 + 500) / 1000 }, sessionId: 2 });
+      await capture.stop();
+
+      const checkpoints = [{ label: "steps[0] (rule opened)", afterT: 3, beforeT: 3.5, beforeHash: capture.frames[0].sha256 }];
+      expect(captureProblems(capture.frames, { from: 0.1, to: 3.6, fps: 25, checkpoints })).toEqual([
+        "the screencast stalled before steps[0] (rule opened) (no encoded frame in [3.00, 3.50])",
+      ]);
+      expect(capture.frames[1].t).toBe(0.5);
+      expect(fail).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects and acknowledges screencast frames without a valid paint timestamp", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "walkthrough-capture-"));
+    const t0 = Date.now();
+    const cdp = Object.assign(new EventEmitter(), { send: vi.fn(), detach: vi.fn() });
+    cdp.send.mockResolvedValue(undefined);
+    const fail = vi.fn();
+
+    try {
+      const capture = await startCapture(cdp, { dir, t0, viewport: DEFAULTS, fail });
+      for (const [index, timestamp] of [undefined, NaN, 0.5, t0 / 1000 + 60].entries()) {
+        const sessionId = index + 1;
+        cdp.emit("Page.screencastFrame", { data: "YQ==", metadata: { timestamp }, sessionId });
+        expect(cdp.send).toHaveBeenCalledWith("Page.screencastFrameAck", { sessionId });
+      }
+      await capture.stop();
+
+      expect(capture.frames).toEqual([]);
+      expect(fail).toHaveBeenCalledTimes(4);
+      expect(fail).toHaveBeenCalledWith(expect.stringContaining("invalid paint timestamp"));
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it("refuse an empty or backwards video and flag stalled screencasts", () => {
