@@ -118,7 +118,7 @@ missing glyphs and captions that do not fit are errors.
   identify that input; otherwise preflight fails. Preflight also refuses a
   malformed key in the open rule's own module: one whose part after `#` is
   empty, contains another `#`, or, after at most one `input.` prefix, is not a
-  plain name (letters, digits and underscores, not starting with a digit).
+  plain name (ASCII letters, digits and underscores, not starting with a digit).
   Other companion input keys, such as the inputs of sibling rules in the same
   module, are dropped, and `set_case` notes how many. Unqualified compatibility
   keys must identify a single graph input.
