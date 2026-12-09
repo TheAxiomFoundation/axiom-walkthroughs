@@ -1,0 +1,21 @@
+{
+  "name": "axiom-walkthroughs",
+  "private": true,
+  "description": "Captioned walkthrough videos of the Axiom app, recorded from scenario files",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22 <25"
+  },
+  "scripts": {
+    "test": "vitest run",
+    "record": "node record.mjs"
+  },
+  "dependencies": {
+    "geist": "1.7.0",
+    "js-yaml": "4.1.1",
+    "playwright": "1.62.1"
+  },
+  "devDependencies": {
+    "vitest": "4.1.5"
+  }
+}

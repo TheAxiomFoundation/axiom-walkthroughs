@@ -1,0 +1,4 @@
+[install]
+# geist declares next as a peer dependency; the recorder needs only its font
+# files, so this asks bun not to install peers. (bun.lock still lists next.)
+peer = false

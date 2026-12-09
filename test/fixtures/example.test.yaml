@@ -1,0 +1,6 @@
+cases:
+  - name: demo
+    input:
+      us:example#input.example_fact: true
+    output:
+      us:example#example_rule: true
